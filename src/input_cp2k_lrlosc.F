@@ -1,0 +1,206 @@
+!--------------------------------------------------------------------------------------------------!
+!   CP2K: A general program to perform molecular dynamics simulations                              !
+!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!                                                                                                  !
+!   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
+!--------------------------------------------------------------------------------------------------!
+
+! **************************************************************************************************
+!> \brief Input section PROPERTIES%LRLOSC for the periodic post-SCF lrLOSC2 correction
+!> \par History
+!>       2026.11 created
+! **************************************************************************************************
+MODULE input_cp2k_lrlosc
+
+   USE input_keyword_types,             ONLY: keyword_create,&
+                                              keyword_release,&
+                                              keyword_type
+   USE input_section_types,             ONLY: section_add_keyword,&
+                                              section_create,&
+                                              section_type
+   USE input_val_types,                 ONLY: real_t
+   USE kinds,                           ONLY: dp
+   USE lrlosc_types,                    ONLY: lrlosc_guess_identity,&
+                                              lrlosc_guess_random,&
+                                              lrlosc_head_gb,&
+                                              lrlosc_head_none,&
+                                              lrlosc_loc_joint,&
+                                              lrlosc_loc_separate,&
+                                              lrlosc_metric_overlap,&
+                                              lrlosc_metric_shortrange
+   USE string_utilities,                ONLY: s2a
+#include "./base/base_uses.f90"
+
+   IMPLICIT NONE
+
+   PRIVATE
+
+   CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'input_cp2k_lrlosc'
+
+   PUBLIC :: create_lrlosc_section
+
+CONTAINS
+
+! **************************************************************************************************
+!> \brief ...
+!> \param section ...
+! **************************************************************************************************
+   SUBROUTINE create_lrlosc_section(section)
+      TYPE(section_type), POINTER                        :: section
+
+      TYPE(keyword_type), POINTER                        :: keyword
+
+      CPASSERT(.NOT. ASSOCIATED(section))
+      CALL section_create(section, __LOCATION__, name="LRLOSC", &
+                          description="Periodic post-SCF lrLOSC2 correction (rpaAllUnscreenedXC curvature, "// &
+                          "PM+energy orbitalets). Requires a closed-shell insulating k-point calculation on "// &
+                          "a full Monkhorst-Pack mesh (FULL_GRID T, SYMMETRY F) with every MO (ADDED_MOS -1), "// &
+                          "a MIN basis (IAO reference) and an RI_AUX basis for every kind.", &
+                          n_keywords=20, n_subsections=0, repeats=.FALSE.)
+      NULLIFY (keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="LOCALIZATION_MODE", &
+                          description="Localize occupied and valence-virtual blocks separately or jointly.", &
+                          usage="LOCALIZATION_MODE SEPARATE", default_i_val=lrlosc_loc_separate, &
+                          enum_c_vals=s2a("SEPARATE", "JOINT"), &
+                          enum_i_vals=[lrlosc_loc_separate, lrlosc_loc_joint], &
+                          enum_desc=s2a("Independent occupied and VVO blocks (bulk default)", &
+                                        "One occupied+VVO block"))
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="INITIAL_GUESS", &
+                          description="Initial rotation of the localization.", &
+                          usage="INITIAL_GUESS RANDOM", default_i_val=lrlosc_guess_random, &
+                          enum_c_vals=s2a("IDENTITY", "RANDOM"), &
+                          enum_i_vals=[lrlosc_guess_identity, lrlosc_guess_random], &
+                          enum_desc=s2a("Canonical occupied and semicanonical VVO orbitals", &
+                                        "Random unitary rotation at every k point"))
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, &
+                          name="SEED", description="Seed of the random guess.", &
+                          usage="SEED 1000", default_i_val=1000)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, &
+                          name="MAX_ITER", description="Maximum L-BFGS iterations.", &
+                          usage="MAX_ITER 50000", default_i_val=50000)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, &
+                          name="LBFGS_MEMORY", description="L-BFGS history length.", &
+                          usage="LBFGS_MEMORY 20", default_i_val=20)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="GAMMA", &
+                          description="Energy weight of the fluctuation objective (750 for bulk lrLOSC2-MB).", &
+                          usage="GAMMA 750.0", default_r_val=750.0_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="ENERGY_SCALE", &
+                          description="Energy scale E0 of the fluctuation objective [Hartree].", &
+                          usage="ENERGY_SCALE 1.0", default_r_val=1.0_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, &
+                          name="ETA", description="Regulator of the two-norm objective.", &
+                          usage="ETA 1.0E-9", default_r_val=1.0E-9_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="EPS_GRAD", &
+                          description="Convergence threshold of the Riemannian gradient norm.", &
+                          usage="EPS_GRAD 1.0E-7", default_r_val=1.0E-7_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="LO_FILE_READ", &
+                          description="Read localized orbitals (CP2K AO order) instead of localizing.", &
+                          usage="LO_FILE_READ lo.dat", default_c_val="")
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="LO_FILE_WRITE", &
+                          description="Write the localized orbitals to this file.", &
+                          usage="LO_FILE_WRITE lo.dat", default_c_val="")
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="KAPPA_FILE_READ", &
+                          description="Read kappa_R (including the head) instead of computing it.", &
+                          usage="KAPPA_FILE_READ kappa.dat", default_c_val="")
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="KAPPA_FILE_WRITE", &
+                          description="Write kappa_R (including the head) to this file.", &
+                          usage="KAPPA_FILE_WRITE kappa.dat", default_c_val="")
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="INCLUDE_XC", &
+                          description="Add the unscreened same-spin parent XC kernel to the curvature.", &
+                          usage="INCLUDE_XC T", default_l_val=.TRUE., lone_keyword_l_val=.TRUE.)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="SCREENING", &
+                          description="Screen the Coulomb curvature with the static parent RPA response.", &
+                          usage="SCREENING T", default_l_val=.TRUE., lone_keyword_l_val=.TRUE.)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="COULOMB_HEAD", &
+                          description="Treatment of the q+G=0 Coulomb head.", &
+                          usage="COULOMB_HEAD GB", default_i_val=lrlosc_head_gb, &
+                          enum_c_vals=s2a("GB", "NONE"), &
+                          enum_i_vals=[lrlosc_head_gb, lrlosc_head_none], &
+                          enum_desc=s2a("Dielectric-screened Gygi-Baldereschi (Madelung) head", &
+                                        "Omit the singular head (finite-body diagnostic)"))
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="DIELECTRIC", &
+                          description="Ion-clamped macroscopic dielectric constant (one value) or Cartesian "// &
+                          "tensor (nine values) used by the GB head.", &
+                          usage="DIELECTRIC 2.5", type_of_var=real_t, n_var=-1, default_r_vals=[0.0_dp])
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="RI_METRIC", &
+                          description="Fitting metric of the pair densities.", &
+                          usage="RI_METRIC SHORTRANGE", default_i_val=lrlosc_metric_shortrange, &
+                          enum_c_vals=s2a("SHORTRANGE", "OVERLAP"), &
+                          enum_i_vals=[lrlosc_metric_shortrange, lrlosc_metric_overlap], &
+                          enum_desc=s2a("erfc(omega r)/r (the real-space Ewald part)", "Overlap metric"))
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="RI_OMEGA", &
+                          description="Range separation omega of the erfc metric and Ewald split [1/Bohr].", &
+                          usage="RI_OMEGA 0.5", default_r_val=0.5_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="EPS_RI_METRIC", &
+                          description="Relative eigenvalue cutoff when inverting the RI metric M(q).", &
+                          usage="EPS_RI_METRIC 1.0E-10", default_r_val=1.0E-10_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="EPS_INTEGRAL", &
+                          description="Accuracy defining the range of the erfc operator.", &
+                          usage="EPS_INTEGRAL 1.0E-12", default_r_val=1.0E-12_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+   END SUBROUTINE create_lrlosc_section
+
+END MODULE input_cp2k_lrlosc

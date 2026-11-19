@@ -311,6 +311,7 @@ list(
   input_cp2k_hfx.F
   input_cp2k_kpoints.F
   input_cp2k_loc.F
+  input_cp2k_lrlosc.F
   input_cp2k_ls.F
   input_cp2k_mixed.F
   input_cp2k_mm.F
@@ -379,6 +380,14 @@ list(
   lri_ks_methods.F
   lri_optimize_ri_basis.F
   lri_optimize_ri_basis_types.F
+  lrlosc_curvature.F
+  lrlosc_integrals.F
+  lrlosc_kp_data.F
+  lrlosc_linalg.F
+  lrlosc_localization.F
+  lrlosc_methods.F
+  lrlosc_types.F
+  lrlosc_xc.F
   ls_matrix_exp.F
   manybody_eam.F
   manybody_deepmd.F

@@ -65,6 +65,7 @@ MODULE input_cp2k_properties_dft
                             create_lrigpw_section
    USE input_cp2k_kpoints, ONLY: create_kpoint_set_section, use_k290_kpoint_backend, use_spglib_kpoint_backend
    USE input_cp2k_loc, ONLY: create_localize_section
+   USE input_cp2k_lrlosc, ONLY: create_lrlosc_section
    USE input_cp2k_resp, ONLY: create_resp_section
    USE input_cp2k_xc, ONLY: create_xc_section
    USE input_keyword_types, ONLY: keyword_create, &
@@ -178,6 +179,10 @@ CONTAINS
       CALL section_release(subsection)
 
       CALL create_tipscan_section(subsection)
+      CALL section_add_subsection(section, subsection)
+      CALL section_release(subsection)
+
+      CALL create_lrlosc_section(subsection)
       CALL section_add_subsection(section, subsection)
       CALL section_release(subsection)
 

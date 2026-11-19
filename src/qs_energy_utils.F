@@ -32,6 +32,7 @@ MODULE qs_energy_utils
                                               section_vals_get_subs_vals,&
                                               section_vals_type
    USE kinds,                           ONLY: dp
+   USE lrlosc_methods,                  ONLY: lrlosc_post_scf
    USE message_passing,                 ONLY: mp_para_env_type
    USE mulliken,                        ONLY: atom_trace
    USE post_scf_bandstructure_methods,  ONLY: post_scf_bandstructure
@@ -100,7 +101,7 @@ CONTAINS
       CHARACTER(len=*), PARAMETER :: routineN = 'qs_energies_properties'
 
       INTEGER                                            :: handle, natom
-      LOGICAL                                            :: do_bse_props, do_et, do_et_proj, &
+      LOGICAL                                            :: do_bse_props, do_et, do_et_proj, do_lrlosc, &
                                                             do_post_scf_bandstructure, do_tip_scan
       REAL(KIND=dp)                                      :: ekts
       TYPE(atprop_type), POINTER                         :: atprop
@@ -109,7 +110,7 @@ CONTAINS
       TYPE(pw_env_type), POINTER                         :: pw_env
       TYPE(pw_r3d_rs_type), POINTER                      :: v_hartree_rspace
       TYPE(qs_energy_type), POINTER                      :: energy
-      TYPE(section_vals_type), POINTER                   :: bse_props_section, input, &
+      TYPE(section_vals_type), POINTER                   :: bse_props_section, input, lrlosc_section, &
                                                             post_scf_bands_section, proj_section, &
                                                             rest_b_section, tip_scan_section
 
@@ -227,6 +228,12 @@ CONTAINS
       IF (do_tip_scan) THEN
          CALL tip_scanning(qs_env, tip_scan_section)
       END IF
+
+      ! periodic post-SCF lrLOSC2 correction
+      NULLIFY (lrlosc_section)
+      lrlosc_section => section_vals_get_subs_vals(input, "PROPERTIES%LRLOSC")
+      CALL section_vals_get(lrlosc_section, explicit=do_lrlosc)
+      IF (do_lrlosc) CALL lrlosc_post_scf(qs_env, lrlosc_section)
 
       CALL timestop(handle)
 

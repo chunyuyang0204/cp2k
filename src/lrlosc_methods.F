@@ -26,8 +26,10 @@ MODULE lrlosc_methods
    USE kinds,                           ONLY: default_path_length,&
                                               dp
    USE lrlosc_curvature,                ONLY: lrlosc_assemble_kappa,&
+                                              lrlosc_band_correction,&
                                               lrlosc_correction,&
                                               lrlosc_lo_charges,&
+                                              lrlosc_lo_potential,&
                                               lrlosc_rpa_coulomb
    USE lrlosc_integrals,                ONLY: lrlosc_basis_init,&
                                               lrlosc_basis_release,&
@@ -48,11 +50,13 @@ MODULE lrlosc_methods
         lrlosc_control_type, lrlosc_guess_identity, lrlosc_head_gb, lrlosc_kappa_release, &
         lrlosc_kappa_type, lrlosc_kp_release, lrlosc_kp_type, lrlosc_lo_release, lrlosc_lo_type, &
         lrlosc_metric_overlap, lrlosc_xc_grid_atomic, lrlosc_xc_grid_auto, lrlosc_xc_grid_pw
+   USE lrlosc_scf,                      ONLY: lrlosc_density_scf
    USE lrlosc_xc,                       ONLY: lrlosc_xc_curvature
    USE integral_library_types,          ONLY: coulomb_operator_type
    USE message_passing,                 ONLY: mp_para_env_release,&
                                               mp_para_env_type
    USE physcon,                         ONLY: evolt
+   USE qs_energy_types,                 ONLY: qs_energy_type
    USE qs_environment_types,            ONLY: get_qs_env,&
                                               qs_environment_type
 #include "./base/base_uses.f90"
@@ -83,10 +87,13 @@ CONTAINS
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: q_list, qneg
       INTEGER                                            :: handle, i, iat, ik, n, nocc, unit_nr
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: iao_atom
-      REAL(KIND=dp)                                      :: cbm, energy, gap_new, gap_old, op_range, &
-                                                            serr, vbm
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: xc_charges
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: deps
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: umo, vk
+      INTEGER                                            :: imacro
+      LOGICAL                                            :: converged, inner_ok
+      REAL(KIND=dp)                                      :: cbm, de, e_final, e_parent, e_prev, energy, &
+                                                            gap_new, gap_old, op_range, serr, vbm
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: deps, eps_dfa, eps_deg, eps_par, eps_resp
+      TYPE(qs_energy_type), POINTER                      :: qs_energy
       TYPE(coulomb_operator_type)                        :: op
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(lrlosc_basis_type)                            :: minb, orb, ri
@@ -154,10 +161,17 @@ CONTAINS
       END IF
       IF (LEN_TRIM(ctrl%lo_file_write) > 0) CALL write_lo_file(ctrl%lo_file_write, kp, lo, para_env)
 
-      ! 3. curvature
+      ! 3. curvature (the integrals are kept while the curvature is updated self-consistently)
       ALLOCATE (kappa%charges(lo%nlo))
       CALL lrlosc_lo_charges(kp, lo%c_lo, kappa%charges)
+      CALL get_qs_env(qs_env, energy=qs_energy)
+      e_parent = qs_energy%total
+      ALLOCATE (eps_par(kp%nmo, kp%nk), eps_dfa(kp%nmo, kp%nk), eps_resp(kp%nmo, kp%nk), &
+                deps(kp%nmo, kp%nk), vk(lo%nlo, lo%nlo, kp%nk), umo(kp%nmo, kp%nmo, kp%nk))
+      eps_par(:, :) = kp%eps
       IF (LEN_TRIM(ctrl%kappa_file_read) > 0) THEN
+         IF (ctrl%scf_mode >= 2) CALL cp_abort(__LOCATION__, &
+            "lrLOSC2: KAPPA_FILE_READ cannot be combined with SCF 2-5 (the curvature is recomputed)")
          ALLOCATE (kappa%kappa_r(lo%nlo, lo%nlo, kp%nk))
          CALL read_kappa_file(ctrl%kappa_file_read, kp, kappa%kappa_r, para_env)
       ELSE
@@ -175,18 +189,129 @@ CONTAINS
          CALL lrlosc_build_3c(qs_env, kp, ri, orb, op, op_range, q_list, qneg, para_env_grp, b3c)
          ALLOCATE (kappa%bare_q(lo%nlo, lo%nlo, kp%nk), kappa%coulomb_q(lo%nlo, lo%nlo, kp%nk), &
                    kappa%xc_q(lo%nlo, lo%nlo, kp%nk))
-         CALL lrlosc_rpa_coulomb(kp, ctrl, lo%c_lo, b3c, q_list, m_q, v_q, kappa%bare_q, kappa%coulomb_q, &
-                                 para_env, para_env_grp)
+         kappa%xc_q = z_zero
+         IF (ctrl%scf_mode < 2) THEN
+            CALL curvature(.TRUE.)
+            DEALLOCATE (b3c, m_q, v_q, q_list, qneg)
+            CALL mp_para_env_release(para_env_grp)
+            CALL lrlosc_basis_release(ri)
+         END IF
+      END IF
+
+      ! 4. self-consistency and correction
+      converged = .TRUE.
+      SELECT CASE (ctrl%scf_mode)
+      CASE (0)
+         CALL lrlosc_correction(kp, lo, kappa%kappa_r, energy, deps)
+         e_final = e_parent + energy
+      CASE (1)
+         CALL lrlosc_density_scf(qs_env, kp, lo, kappa%kappa_r, ctrl, e_final, energy, eps_dfa, converged, unit_nr, &
+                                 e_start=e_parent)
+         deps(:, :) = kp%eps - eps_par
+      CASE (2, 3)
+         ! ev-lrLOSC: frozen LOs and density, response energies eps_DFA + d eps
+         eps_dfa(:, :) = eps_par
+         CALL ev_loop(MERGE(1, ctrl%scf_max_iter, ctrl%scf_mode == 3), .TRUE.)
+         deps(:, :) = eps_resp - eps_par
+         e_final = e_parent + energy
+      CASE (4, 5)
+         ! micro SCF-lrLOSC: ev curvature at the current density, then the density at frozen curvature
+         eps_dfa(:, :) = eps_par
+         e_prev = e_parent
+         IF (unit_nr > 0) WRITE (unit_nr, '(/,T3,A)') "LRLOSC| macro iterations: ev curvature, then density"
+         DO imacro = 1, MERGE(1, ctrl%scf_max_iter, ctrl%scf_mode == 5)
+            CALL ev_loop(ctrl%scf_max_iter, .TRUE.)
+            ! the density SCF starts from the current orbitals; eps only labels them
+            kp%eps(:, :) = eps_deg
+            IF (imacro == 1) THEN
+               ! the parent energy rebuilt from the parent orbitals (no density mixing)
+               CALL lrlosc_density_scf(qs_env, kp, lo, kappa%kappa_r, ctrl, e_final, energy, eps_dfa, &
+                                       inner_ok, unit_nr, e_start=e_parent)
+               e_prev = e_parent
+            ELSE
+               CALL lrlosc_density_scf(qs_env, kp, lo, kappa%kappa_r, ctrl, e_final, energy, eps_dfa, &
+                                       inner_ok, unit_nr)
+            END IF
+            converged = converged .AND. inner_ok
+            de = e_final - e_prev
+            e_prev = e_final
+            IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,I5,F22.12,ES16.4)') "LRLOSC| macro", imacro, e_final, de
+            IF (ABS(de) < ctrl%scf_threshold) EXIT
+         END DO
+         IF (ABS(de) >= ctrl%scf_threshold .AND. ctrl%scf_mode == 4) THEN
+            converged = .FALSE.
+            CPWARN("lrLOSC2: SCF 4 macro iterations did not converge")
+         END IF
+         deps(:, :) = kp%eps - eps_par
+      END SELECT
+      IF (ALLOCATED(b3c)) THEN
          DEALLOCATE (b3c, m_q, v_q, q_list, qneg)
          CALL mp_para_env_release(para_env_grp)
          CALL lrlosc_basis_release(ri)
-         kappa%xc_q = z_zero
-         ALLOCATE (xc_charges(lo%nlo))
-         IF (ctrl%include_xc) CALL lrlosc_xc_curvature(qs_env, kp, orb, lo%c_lo, ctrl, kappa%xc_q, &
-                                                       xc_charges, unit_nr)
-         IF (unit_nr > 0 .AND. ctrl%include_xc) WRITE (unit_nr, '(T3,A,T56,ES25.6)') &
-            "LRLOSC| max |grid LO charge - 1|", MAXVAL(ABS(xc_charges - 1.0_dp))
-         DEALLOCATE (xc_charges)
+      END IF
+      IF (LEN_TRIM(ctrl%kappa_file_write) > 0) CALL write_kappa_file(ctrl%kappa_file_write, kp, kappa%kappa_r, &
+                                                                      para_env)
+
+      IF (unit_nr > 0) THEN
+         nocc = kp%nocc
+         vbm = MAXVAL(eps_par(nocc, :))
+         cbm = MINVAL(eps_par(nocc + 1, :))
+         gap_old = cbm - vbm
+         gap_new = MINVAL(eps_par(nocc + 1, :) + deps(nocc + 1, :)) - MAXVAL(eps_par(nocc, :) + deps(nocc, :))
+         IF (ctrl%scf_mode == 0) THEN
+            WRITE (unit_nr, '(T3,A,T56,F25.12)') "LRLOSC| energy correction per cell [Hartree]", energy
+         ELSE
+            WRITE (unit_nr, '(T3,A,T76,I5)') "LRLOSC| SCF mode", ctrl%scf_mode
+            WRITE (unit_nr, '(T3,A,T78,L3)') "LRLOSC| converged", converged
+            WRITE (unit_nr, '(T3,A,T56,F25.12)') "LRLOSC| parent total energy [Hartree]", e_parent
+            WRITE (unit_nr, '(T3,A,T56,F25.12)') "LRLOSC| lrLOSC total energy [Hartree]", e_final
+            WRITE (unit_nr, '(T3,A,T56,F25.12)') "LRLOSC| E_lrLOSC per cell [Hartree]", energy
+            WRITE (unit_nr, '(T3,A,T56,F25.12)') "LRLOSC| energy correction per cell [Hartree]", e_final - e_parent
+         END IF
+         WRITE (unit_nr, '(T3,A,T56,F25.12)') "LRLOSC| parent gap [eV]", gap_old*evolt
+         IF (ctrl%scf_mode == 0) THEN
+            WRITE (unit_nr, '(T3,A,T56,F25.12)') "LRLOSC| corrected gap (first order) [eV]", gap_new*evolt
+         ELSE
+            WRITE (unit_nr, '(T3,A,T56,F25.12)') "LRLOSC| corrected gap [eV]", gap_new*evolt
+         END IF
+         WRITE (unit_nr, '(T3,A)') "LRLOSC| k point, band, parent eps [eV], correction [eV]"
+         DO ik = 1, kp%nk
+            DO n = 1, MIN(kp%nmo, nocc + 4)
+               WRITE (unit_nr, '(T3,A,I5,3F10.5,I6,2F16.8)') "LRLOSC|", ik, kp%xkp(:, ik), n, &
+                  eps_par(n, ik)*evolt, deps(n, ik)*evolt
+            END DO
+         END DO
+         WRITE (unit_nr, '(T2,A)') REPEAT("=", 79)
+      END IF
+      DEALLOCATE (deps, eps_par, eps_dfa, eps_resp, vk, umo)
+      IF (ALLOCATED(eps_deg)) DEALLOCATE (eps_deg)
+
+      CALL lrlosc_kappa_release(kappa)
+      CALL lrlosc_lo_release(lo)
+      CALL lrlosc_basis_release(orb)
+      CALL lrlosc_kp_release(kp)
+      CALL timestop(handle)
+
+   CONTAINS
+
+! **************************************************************************************************
+!> \brief kappa from the current kp%c (and lo%lo2co), with kp%eps as response energies
+!> \param do_xc recompute the XC curvature (density changed)
+! **************************************************************************************************
+      SUBROUTINE curvature(do_xc)
+         LOGICAL, INTENT(IN)                             :: do_xc
+
+         REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: xc_charges
+
+         CALL lrlosc_rpa_coulomb(kp, ctrl, lo%c_lo, b3c, q_list, m_q, v_q, kappa%bare_q, kappa%coulomb_q, &
+                                 para_env, para_env_grp)
+         IF (do_xc .AND. ctrl%include_xc) THEN
+            ALLOCATE (xc_charges(lo%nlo))
+            CALL lrlosc_xc_curvature(qs_env, kp, orb, lo%c_lo, ctrl, kappa%xc_q, xc_charges, unit_nr)
+            IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,T56,ES25.6)') &
+               "LRLOSC| max |grid LO charge - 1|", MAXVAL(ABS(xc_charges - 1.0_dp))
+            DEALLOCATE (xc_charges)
+         END IF
          CALL lrlosc_assemble_kappa(kp, ctrl, kappa, unit_nr)
          IF (unit_nr > 0) THEN
             WRITE (unit_nr, '(T3,A)') &
@@ -199,38 +324,64 @@ CONTAINS
                   evolt*kappa%kappa_r(i, i, kp%home_r)
             END DO
          END IF
-      END IF
-      IF (LEN_TRIM(ctrl%kappa_file_write) > 0) CALL write_kappa_file(ctrl%kappa_file_write, kp, kappa%kappa_r, &
-                                                                      para_env)
+      END SUBROUTINE curvature
 
-      ! 4. correction
-      ALLOCATE (deps(kp%nmo, kp%nk))
-      CALL lrlosc_correction(kp, lo, kappa%kappa_r, energy, deps)
-      IF (unit_nr > 0) THEN
-         nocc = kp%nocc
-         vbm = MAXVAL(kp%eps(nocc, :))
-         cbm = MINVAL(kp%eps(nocc + 1, :))
-         gap_old = cbm - vbm
-         gap_new = MINVAL(kp%eps(nocc + 1, :) + deps(nocc + 1, :)) - MAXVAL(kp%eps(nocc, :) + deps(nocc, :))
-         WRITE (unit_nr, '(T3,A,T56,F25.12)') "LRLOSC| energy correction per cell [Hartree]", energy
-         WRITE (unit_nr, '(T3,A,T56,F25.12)') "LRLOSC| parent gap [eV]", gap_old*evolt
-         WRITE (unit_nr, '(T3,A,T56,F25.12)') "LRLOSC| corrected gap (first order) [eV]", gap_new*evolt
-         WRITE (unit_nr, '(T3,A)') "LRLOSC| k point, band, parent eps [eV], correction [eV]"
-         DO ik = 1, kp%nk
-            DO n = 1, MIN(kp%nmo, nocc + 4)
-               WRITE (unit_nr, '(T3,A,I5,3F10.5,I6,2F16.8)') "LRLOSC|", ik, kp%xkp(:, ik), n, &
-                  kp%eps(n, ik)*evolt, deps(n, ik)*evolt
+! **************************************************************************************************
+!> \brief ev iterations at the current density: kappa(eps_resp) -> eps_resp = eps_dfa + d eps.
+!>        The first curvature uses the current kp%eps. Bands degenerate in the current kp%eps are
+!>        rotated into eigenvectors of V, which fixes the gauge of the response energies.
+!> \param max_iter ...
+!> \param new_density the XC curvature is recomputed in the first iteration
+! **************************************************************************************************
+      SUBROUTINE ev_loop(max_iter, new_density)
+         INTEGER, INTENT(IN)                             :: max_iter
+         LOGICAL, INTENT(IN)                             :: new_density
+
+         COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)  :: tmp
+         INTEGER                                         :: iev, jk, n0, n1
+         REAL(KIND=dp)                                   :: dmax
+
+         IF (.NOT. ALLOCATED(eps_deg)) ALLOCATE (eps_deg(kp%nmo, kp%nk))
+         eps_deg(:, :) = kp%eps
+         ! <n|H_DFA|n> is not defined band by band inside a degenerate group: use the group mean
+         DO jk = 1, kp%nk
+            n0 = 1
+            DO WHILE (n0 <= kp%nmo)
+               n1 = n0
+               DO WHILE (n1 < kp%nmo)
+                  IF (ABS(eps_deg(n1 + 1, jk) - eps_deg(n0, jk)) > 1.0E-6_dp) EXIT
+                  n1 = n1 + 1
+               END DO
+               eps_dfa(n0:n1, jk) = SUM(eps_dfa(n0:n1, jk))/REAL(n1 - n0 + 1, dp)
+               n0 = n1 + 1
             END DO
          END DO
-         WRITE (unit_nr, '(T2,A)') REPEAT("=", 79)
-      END IF
-      DEALLOCATE (deps)
+         ALLOCATE (tmp(MAX(kp%nao, lo%nlo), kp%nmo))
+         IF (unit_nr > 0) WRITE (unit_nr, '(/,T3,A)') "LRLOSC| ev iterations (response energies eps_DFA + d eps)"
+         DO iev = 1, max_iter
+            CALL curvature(new_density .AND. iev == 1)
+            CALL lrlosc_lo_potential(kp, lo%lo2co, kappa%kappa_r, energy, vk)
+            CALL lrlosc_band_correction(kp, lo%lo2co, vk, eps_deg, deps, umo)
+            DO jk = 1, kp%nk
+               CALL zmm('N', 'N', kp%c(:, :, jk), umo(:, :, jk), tmp(1:kp%nao, :))
+               kp%c(:, :, jk) = tmp(1:kp%nao, :)
+               CALL zmm('N', 'N', lo%lo2co(:, :, jk), umo(:, :, jk), tmp(1:lo%nlo, :))
+               lo%lo2co(:, :, jk) = tmp(1:lo%nlo, :)
+            END DO
+            eps_resp(:, :) = eps_dfa + deps
+            dmax = MAXVAL(ABS(eps_resp - kp%eps))
+            kp%eps(:, :) = eps_resp
+            IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,I5,A,ES14.4)') "LRLOSC| ev", iev, &
+               "   max |change of eps| [Hartree]", dmax
+            IF (dmax < ctrl%ev_threshold) EXIT
+         END DO
+         IF (dmax >= ctrl%ev_threshold .AND. max_iter > 1) THEN
+            CPWARN("lrLOSC2: ev iterations did not converge")
+            IF (ctrl%scf_mode == 2) converged = .FALSE.
+         END IF
+         DEALLOCATE (tmp)
+      END SUBROUTINE ev_loop
 
-      CALL lrlosc_kappa_release(kappa)
-      CALL lrlosc_lo_release(lo)
-      CALL lrlosc_basis_release(orb)
-      CALL lrlosc_kp_release(kp)
-      CALL timestop(handle)
    END SUBROUTINE lrlosc_post_scf
 
 ! **************************************************************************************************
@@ -375,6 +526,18 @@ CONTAINS
       CALL section_vals_val_get(section, "XC_GRID", i_val=ctrl%xc_grid)
       CALL section_vals_val_get(section, "XC_RADIAL_POINTS", i_val=ctrl%xc_nrad)
       CALL section_vals_val_get(section, "XC_ANGULAR_POINTS", i_val=ctrl%xc_nang)
+      CALL section_vals_val_get(section, "SCF", i_val=ctrl%scf_mode)
+      CALL section_vals_val_get(section, "SCF_MAX_ITER", i_val=ctrl%scf_max_iter)
+      CALL section_vals_val_get(section, "SCF_THRESHOLD", r_val=ctrl%scf_threshold)
+      CALL section_vals_val_get(section, "EV_THRESHOLD", r_val=ctrl%ev_threshold)
+      CALL section_vals_val_get(section, "INNER_MAX_ITER", i_val=ctrl%inner_max_iter)
+      CALL section_vals_val_get(section, "INNER_DIIS", i_val=ctrl%inner_ndiis)
+      CALL section_vals_val_get(section, "INNER_EPS_ENERGY", r_val=ctrl%inner_eps_energy)
+      CALL section_vals_val_get(section, "INNER_EPS_GRAD", r_val=ctrl%inner_eps_grad)
+      IF (ctrl%scf_mode < 0 .OR. ctrl%scf_mode > 5) &
+         CPABORT("lrLOSC2: SCF must be 0 (post-SCF), 1, 2, 3, 4 or 5")
+      IF (ctrl%scf_max_iter < 1 .OR. ctrl%inner_max_iter < 1 .OR. ctrl%inner_ndiis < 1) &
+         CPABORT("lrLOSC2: SCF_MAX_ITER, INNER_MAX_ITER and INNER_DIIS must be positive")
       CALL section_vals_val_get(section, "DIELECTRIC", r_vals=diel)
       ctrl%dielectric = 0.0_dp
       IF (SIZE(diel) == 1) THEN

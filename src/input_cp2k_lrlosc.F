@@ -243,6 +243,59 @@ CONTAINS
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
+      CALL keyword_create(keyword, __LOCATION__, name="SCF", &
+                          description="Self-consistency of lib_lrLOSC: 0 post-SCF; 1 relax the density "// &
+                          "with frozen LOs and curvature; 2 ev-lrLOSC (frozen LOs and density, curvature "// &
+                          "with corrected response energies); 3 one ev step; 4 ev curvature and density "// &
+                          "with frozen LOs; 5 one macro step of 4.", &
+                          usage="SCF 1", default_i_val=0)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="SCF_MAX_ITER", &
+                          description="Maximum ev iterations (SCF 2) or macro iterations (SCF 4).", &
+                          usage="SCF_MAX_ITER 10", default_i_val=10)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="SCF_THRESHOLD", &
+                          description="Total energy change [Hartree] converging the macro loop of SCF 4.", &
+                          usage="SCF_THRESHOLD 1.0E-7", default_r_val=1.0E-7_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="EV_THRESHOLD", &
+                          description="Largest change of a corrected orbital energy [Hartree] converging "// &
+                          "the ev iterations.", &
+                          usage="EV_THRESHOLD 1.0E-6", default_r_val=1.0E-6_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="INNER_MAX_ITER", &
+                          description="Maximum iterations of the density SCF with frozen curvature.", &
+                          usage="INNER_MAX_ITER 100", default_i_val=100)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="INNER_DIIS", &
+                          description="Number of Fock matrices kept by the CDIIS of the density SCF.", &
+                          usage="INNER_DIIS 8", default_i_val=8)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="INNER_EPS_ENERGY", &
+                          description="Energy change [Hartree] converging the density SCF.", &
+                          usage="INNER_EPS_ENERGY 1.0E-9", default_r_val=1.0E-9_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="INNER_EPS_GRAD", &
+                          description="Largest element of the orthonormal-basis commutator FPS - SPF "// &
+                          "converging the density SCF.", &
+                          usage="INNER_EPS_GRAD 1.0E-5", default_r_val=1.0E-5_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
    END SUBROUTINE create_lrlosc_section
 
 END MODULE input_cp2k_lrlosc

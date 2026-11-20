@@ -75,6 +75,16 @@ MODULE lrlosc_types
       INTEGER                                     :: xc_nrad = 150, xc_nang = 590
       CHARACTER(LEN=default_path_length)          :: kappa_file_write = ""
       CHARACTER(LEN=default_path_length)          :: kappa_file_read = ""
+      ! self-consistency (lib_lrLOSC scf modes): 0 post-SCF, 1 density with frozen kappa,
+      ! 2 ev (response energies), 3 one-shot ev, 4 ev + density, 5 one-shot of 4
+      INTEGER                                     :: scf_mode = 0
+      INTEGER                                     :: scf_max_iter = 10
+      REAL(KIND=dp)                               :: scf_threshold = 1.0E-7_dp
+      REAL(KIND=dp)                               :: ev_threshold = 1.0E-6_dp
+      INTEGER                                     :: inner_max_iter = 100
+      INTEGER                                     :: inner_ndiis = 8
+      REAL(KIND=dp)                               :: inner_eps_energy = 1.0E-9_dp
+      REAL(KIND=dp)                               :: inner_eps_grad = 1.0E-5_dp
    END TYPE lrlosc_control_type
 
    ! **************************************************************************************************

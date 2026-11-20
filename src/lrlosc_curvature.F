@@ -48,7 +48,7 @@ MODULE lrlosc_curvature
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'lrlosc_curvature'
 
    PUBLIC :: lrlosc_rpa_coulomb, lrlosc_assemble_kappa, lrlosc_correction, lrlosc_madelung, &
-             lrlosc_lo_charges
+             lrlosc_lo_charges, lrlosc_lo_potential, lrlosc_band_correction
 
 CONTAINS
 
@@ -369,27 +369,46 @@ CONTAINS
       REAL(KIND=dp), INTENT(OUT)                         :: energy
       REAL(KIND=dp), DIMENSION(:, :), INTENT(OUT)        :: deps
 
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: vk
+
+      ALLOCATE (vk(lo%nlo, lo%nlo, kp%nk))
+      CALL lrlosc_lo_potential(kp, lo%lo2co, kappa_r, energy, vk)
+      CALL lrlosc_band_correction(kp, lo%lo2co, vk, kp%eps, deps)
+      DEALLOCATE (vk)
+   END SUBROUTINE lrlosc_correction
+
+! **************************************************************************************************
+!> \brief Energy and LO-basis potential V(k) of the fixed-curvature correction for the occupations
+!>        kp%occ of the orbitals C = C_lo lo2co
+!> \param kp ...
+!> \param lo2co (nlo, nmo, nk) = C_lo^H S C
+!> \param kappa_r (nlo, nlo, nk) on kp%rvec, including the head
+!> \param energy total restricted energy correction per cell (both spins)
+!> \param vk (nlo, nlo, nk) Hermitian potential, V_k = sum_R exp(2 pi i k.R) V_R
+! **************************************************************************************************
+   SUBROUTINE lrlosc_lo_potential(kp, lo2co, kappa_r, energy, vk)
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: lo2co
+      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(IN)      :: kappa_r
+      REAL(KIND=dp), INTENT(OUT)                         :: energy
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)  :: vk
+
       COMPLEX(KIND=dp)                                   :: phase
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: tmp, vk, vlo
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: tmp
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: lam_k, lam_r, pot_r
       INTEGER                                            :: i, ik, ir, n, nk, nlo, nmo
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: vsub
-      INTEGER                                            :: m
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: wsub
-      REAL(KIND=dp), PARAMETER                           :: eps_degen = 1.0E-6_dp
       REAL(KIND=dp)                                      :: e_spin
 
       nk = kp%nk
-      nlo = lo%nlo
-      nmo = kp%nmo
-      ALLOCATE (lam_k(nlo, nlo, nk), lam_r(nlo, nlo, nk), pot_r(nlo, nlo, nk), tmp(nlo, nmo), &
-                vk(nlo, nlo), vlo(nmo, nmo))
+      nlo = SIZE(lo2co, 1)
+      nmo = SIZE(lo2co, 2)
+      ALLOCATE (lam_k(nlo, nlo, nk), lam_r(nlo, nlo, nk), pot_r(nlo, nlo, nk), tmp(nlo, nmo))
       ! per-spin local occupations lambda_k = lo2co diag(f/2) lo2co^H
       DO ik = 1, nk
          DO n = 1, nmo
-            tmp(:, n) = lo%lo2co(:, n, ik)*0.5_dp*kp%occ(n, ik)
+            tmp(:, n) = lo2co(:, n, ik)*0.5_dp*kp%occ(n, ik)
          END DO
-         CALL zmm('N', 'C', tmp, lo%lo2co(:, :, ik), lam_k(:, :, ik))
+         CALL zmm('N', 'C', tmp, lo2co(:, :, ik), lam_k(:, :, ik))
       END DO
       lam_r = z_zero
       DO ir = 1, nk
@@ -409,36 +428,70 @@ CONTAINS
       e_spin = 0.5_dp*(e_spin - SUM(kappa_r*ABS(lam_r)**2))
       energy = 2.0_dp*e_spin
       DO ik = 1, nk
-         vk = z_zero
+         vk(:, :, ik) = z_zero
          DO ir = 1, nk
             phase = EXP(CMPLX(0.0_dp, twopi*DOT_PRODUCT(kp%xkp(:, ik), REAL(kp%rvec(:, ir), dp)), KIND=dp))
-            vk = vk + phase*pot_r(:, :, ir)
+            vk(:, :, ik) = vk(:, :, ik) + phase*pot_r(:, :, ir)
          END DO
-         vk = 0.5_dp*(vk + CONJG(TRANSPOSE(vk)))
-         CALL zmm('N', 'N', vk, lo%lo2co(:, :, ik), tmp)
-         CALL zmm('C', 'N', lo%lo2co(:, :, ik), tmp, vlo)
-         ! first-order degenerate perturbation theory: within every group of degenerate parent
-         ! bands the corrections are the eigenvalues of V (gauge invariant)
+         vk(:, :, ik) = 0.5_dp*(vk(:, :, ik) + CONJG(TRANSPOSE(vk(:, :, ik))))
+      END DO
+      DEALLOCATE (lam_k, lam_r, pot_r, tmp)
+   END SUBROUTINE lrlosc_lo_potential
+
+! **************************************************************************************************
+!> \brief First-order band corrections <n|V(k)|n>. Within every group of bands degenerate in
+!>        eps_ref (1e-6 Ha) the corrections are the eigenvalues of V (gauge invariant); umo returns
+!>        the rotation of the bands into these eigenvectors (identity outside the groups).
+!> \param kp ...
+!> \param lo2co (nlo, nmo, nk)
+!> \param vk (nlo, nlo, nk) LO-basis potential
+!> \param eps_ref (nmo, nk) energies defining the degenerate groups
+!> \param deps (nmo, nk)
+!> \param umo (nmo, nmo, nk), optional
+! **************************************************************************************************
+   SUBROUTINE lrlosc_band_correction(kp, lo2co, vk, eps_ref, deps, umo)
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: lo2co, vk
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: eps_ref
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(OUT)        :: deps
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(OUT), &
+         OPTIONAL                                        :: umo
+
+      REAL(KIND=dp), PARAMETER                           :: eps_degen = 1.0E-6_dp
+
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: tmp, vlo, vsub
+      INTEGER                                            :: ik, m, n, nlo, nmo
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: wsub
+
+      nlo = SIZE(lo2co, 1)
+      nmo = SIZE(lo2co, 2)
+      ALLOCATE (tmp(nlo, nmo), vlo(nmo, nmo))
+      IF (PRESENT(umo)) umo = z_zero
+      DO ik = 1, kp%nk
+         CALL zmm('N', 'N', vk(:, :, ik), lo2co(:, :, ik), tmp)
+         CALL zmm('C', 'N', lo2co(:, :, ik), tmp, vlo)
          n = 1
          DO WHILE (n <= nmo)
             m = n
             DO WHILE (m < nmo)
-               IF (ABS(kp%eps(m + 1, ik) - kp%eps(n, ik)) > eps_degen) EXIT
+               IF (ABS(eps_ref(m + 1, ik) - eps_ref(n, ik)) > eps_degen) EXIT
                m = m + 1
             END DO
             IF (m == n) THEN
                deps(n, ik) = REAL(vlo(n, n), dp)
+               IF (PRESENT(umo)) umo(n, n, ik) = z_one
             ELSE
                ALLOCATE (vsub(m - n + 1, m - n + 1), wsub(m - n + 1))
                vsub(:, :) = vlo(n:m, n:m)
                CALL herm_eig(vsub, wsub)
                deps(n:m, ik) = wsub
+               IF (PRESENT(umo)) umo(n:m, n:m, ik) = vsub
                DEALLOCATE (vsub, wsub)
             END IF
             n = m + 1
          END DO
       END DO
-      DEALLOCATE (lam_k, lam_r, pot_r, tmp, vk, vlo)
-   END SUBROUTINE lrlosc_correction
+      DEALLOCATE (tmp, vlo)
+   END SUBROUTINE lrlosc_band_correction
 
 END MODULE lrlosc_curvature

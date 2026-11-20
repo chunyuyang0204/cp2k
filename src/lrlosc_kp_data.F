@@ -60,7 +60,7 @@ MODULE lrlosc_kp_data
 
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'lrlosc_kp_data'
 
-   PUBLIC :: lrlosc_collect_kp_data, lrlosc_mesh_index
+   PUBLIC :: lrlosc_collect_kp_data, lrlosc_mesh_index, lrlosc_rs_to_k
 
 CONTAINS
 
@@ -85,17 +85,14 @@ CONTAINS
       INTEGER, DIMENSION(:, :, :), POINTER               :: cell_to_index
       LOGICAL                                            :: use_real_wfn
       REAL(KIND=dp)                                      :: occ_err
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: re_buf, s_im, s_re
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: re_buf
       REAL(KIND=dp), DIMENSION(:), POINTER               :: eigenvalues, occupation_numbers, wkp
       REAL(KIND=dp), DIMENSION(:, :), POINTER            :: xkp
       TYPE(cell_type), POINTER                           :: cell
       TYPE(cp_blacs_env_type), POINTER                   :: blacs_env
       TYPE(cp_cfm_type), POINTER                         :: cmo_coeff
-      TYPE(cp_fm_struct_type), POINTER                   :: fm_struct
-      TYPE(cp_fm_type)                                   :: fm_s
       TYPE(cp_fm_type), POINTER                          :: mo_coeff_re
       TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: matrix_s
-      TYPE(dbcsr_type), POINTER                          :: cmatrix, rmatrix, tmpmat
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(kpoint_env_type), POINTER                     :: kpe
       TYPE(kpoint_type), POINTER                         :: kpoints
@@ -206,36 +203,8 @@ CONTAINS
          CPABORT("lrLOSC2 requires a nonzero global band gap")
 
       ! overlap S(k)
-      ALLOCATE (kp%s(nao, nao, nk), s_re(nao, nao), s_im(nao, nao))
-      ALLOCATE (rmatrix, cmatrix, tmpmat)
-      CALL dbcsr_create(rmatrix, template=matrix_s(1, 1)%matrix, matrix_type=dbcsr_type_symmetric)
-      CALL dbcsr_create(cmatrix, template=matrix_s(1, 1)%matrix, matrix_type=dbcsr_type_antisymmetric)
-      CALL dbcsr_create(tmpmat, template=matrix_s(1, 1)%matrix, matrix_type=dbcsr_type_no_symmetry)
-      CALL cp_dbcsr_alloc_block_from_nbl(rmatrix, sab_nl)
-      CALL cp_dbcsr_alloc_block_from_nbl(cmatrix, sab_nl)
-      NULLIFY (fm_struct)
-      CALL cp_fm_struct_create(fm_struct, context=blacs_env, nrow_global=nao, ncol_global=nao, &
-                               para_env=para_env)
-      CALL cp_fm_create(fm_s, fm_struct, name="lrLOSC S(k)")
-      CALL cp_fm_struct_release(fm_struct)
-      DO ik = 1, nk
-         CALL dbcsr_set(rmatrix, 0.0_dp)
-         CALL dbcsr_set(cmatrix, 0.0_dp)
-         CALL rskp_transform(rmatrix=rmatrix, cmatrix=cmatrix, rsmat=matrix_s, ispin=1, &
-                             xkp=kp%xkp(1:3, ik), cell_to_index=cell_to_index, sab_nl=sab_nl)
-         CALL dbcsr_desymmetrize(rmatrix, tmpmat)
-         CALL copy_dbcsr_to_fm(tmpmat, fm_s)
-         CALL cp_fm_get_submatrix(fm_s, s_re)
-         CALL dbcsr_desymmetrize(cmatrix, tmpmat)
-         CALL copy_dbcsr_to_fm(tmpmat, fm_s)
-         CALL cp_fm_get_submatrix(fm_s, s_im)
-         kp%s(:, :, ik) = CMPLX(s_re, s_im, KIND=dp)
-      END DO
-      CALL cp_fm_release(fm_s)
-      CALL dbcsr_deallocate_matrix(rmatrix)
-      CALL dbcsr_deallocate_matrix(cmatrix)
-      CALL dbcsr_deallocate_matrix(tmpmat)
-      DEALLOCATE (s_re, s_im)
+      ALLOCATE (kp%s(nao, nao, nk))
+      CALL lrlosc_rs_to_k(qs_env, matrix_s, 1, kp%xkp, kp%s)
 
       ! Gamma-centered q mesh and centered BvK lattice vectors in the same ordering
       ALLOCATE (kp%xq(3, nk), kp%rvec(3, nk), kp%kpq(nk, nk))
@@ -280,6 +249,74 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE lrlosc_collect_kp_data
+
+! **************************************************************************************************
+!> \brief Dense Bloch sum A(k) = sum_R exp(2 pi i k.R) A(R) of a real-space Quickstep matrix
+!>        (overlap or Kohn-Sham, symmetric storage) on every rank
+!> \param qs_env ...
+!> \param matrix_rs (spin, image)
+!> \param ispin ...
+!> \param xkp fractional k points (3, nk)
+!> \param ak (nao, nao, nk)
+! **************************************************************************************************
+   SUBROUTINE lrlosc_rs_to_k(qs_env, matrix_rs, ispin, xkp, ak)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: matrix_rs
+      INTEGER, INTENT(IN)                                :: ispin
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: xkp
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)  :: ak
+
+      CHARACTER(len=*), PARAMETER                        :: routineN = 'lrlosc_rs_to_k'
+
+      INTEGER                                            :: handle, ik, nao
+      INTEGER, DIMENSION(:, :, :), POINTER               :: cell_to_index
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: a_im, a_re
+      TYPE(cp_blacs_env_type), POINTER                   :: blacs_env
+      TYPE(cp_fm_struct_type), POINTER                   :: fm_struct
+      TYPE(cp_fm_type)                                   :: fm_a
+      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: matrix_s
+      TYPE(dbcsr_type), POINTER                          :: cmatrix, rmatrix, tmpmat
+      TYPE(kpoint_type), POINTER                         :: kpoints
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+      TYPE(neighbor_list_set_p_type), DIMENSION(:), &
+         POINTER                                         :: sab_nl
+
+      CALL timeset(routineN, handle)
+      NULLIFY (kpoints, matrix_s, para_env, blacs_env, sab_nl, cell_to_index, fm_struct)
+      CALL get_qs_env(qs_env, kpoints=kpoints, matrix_s_kp=matrix_s, para_env=para_env, blacs_env=blacs_env)
+      CALL get_kpoint_info(kpoints, sab_nl=sab_nl, cell_to_index=cell_to_index)
+      nao = SIZE(ak, 1)
+      ALLOCATE (a_re(nao, nao), a_im(nao, nao))
+      ALLOCATE (rmatrix, cmatrix, tmpmat)
+      CALL dbcsr_create(rmatrix, template=matrix_s(1, 1)%matrix, matrix_type=dbcsr_type_symmetric)
+      CALL dbcsr_create(cmatrix, template=matrix_s(1, 1)%matrix, matrix_type=dbcsr_type_antisymmetric)
+      CALL dbcsr_create(tmpmat, template=matrix_s(1, 1)%matrix, matrix_type=dbcsr_type_no_symmetry)
+      CALL cp_dbcsr_alloc_block_from_nbl(rmatrix, sab_nl)
+      CALL cp_dbcsr_alloc_block_from_nbl(cmatrix, sab_nl)
+      CALL cp_fm_struct_create(fm_struct, context=blacs_env, nrow_global=nao, ncol_global=nao, &
+                               para_env=para_env)
+      CALL cp_fm_create(fm_a, fm_struct, name="lrLOSC A(k)")
+      CALL cp_fm_struct_release(fm_struct)
+      DO ik = 1, SIZE(xkp, 2)
+         CALL dbcsr_set(rmatrix, 0.0_dp)
+         CALL dbcsr_set(cmatrix, 0.0_dp)
+         CALL rskp_transform(rmatrix=rmatrix, cmatrix=cmatrix, rsmat=matrix_rs, ispin=ispin, &
+                             xkp=xkp(1:3, ik), cell_to_index=cell_to_index, sab_nl=sab_nl)
+         CALL dbcsr_desymmetrize(rmatrix, tmpmat)
+         CALL copy_dbcsr_to_fm(tmpmat, fm_a)
+         CALL cp_fm_get_submatrix(fm_a, a_re)
+         CALL dbcsr_desymmetrize(cmatrix, tmpmat)
+         CALL copy_dbcsr_to_fm(tmpmat, fm_a)
+         CALL cp_fm_get_submatrix(fm_a, a_im)
+         ak(:, :, ik) = CMPLX(a_re, a_im, KIND=dp)
+      END DO
+      CALL cp_fm_release(fm_a)
+      CALL dbcsr_deallocate_matrix(rmatrix)
+      CALL dbcsr_deallocate_matrix(cmatrix)
+      CALL dbcsr_deallocate_matrix(tmpmat)
+      DEALLOCATE (a_re, a_im)
+      CALL timestop(handle)
+   END SUBROUTINE lrlosc_rs_to_k
 
 ! **************************************************************************************************
 !> \brief Index of the mesh point equal to x modulo reciprocal lattice vectors, or -1

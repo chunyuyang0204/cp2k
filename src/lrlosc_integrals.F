@@ -33,7 +33,8 @@ MODULE lrlosc_integrals
    USE input_constants,                 ONLY: do_potential_id,&
                                               do_potential_short
    USE integral_library_types,          ONLY: library_libint
-   USE kinds,                           ONLY: dp
+   USE kinds,                           ONLY: dp,&
+                                              int_8
    USE kpoint_coulomb_2c,               ONLY: add_ewald_reciprocal
    USE kpoint_types,                    ONLY: kpoint_create,&
                                               kpoint_release,&
@@ -407,84 +408,141 @@ CONTAINS
       CHARACTER(len=*), PARAMETER                        :: routineN = 'lrlosc_build_3c'
 
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: phj, phk
-      INTEGER :: handle, i, icount, ik, iP, j, jcell, jk, jmu, k, kcell, knu, m0, mu_n, natom, &
-         ncell, nk, nu0, nu_n, P0, P_n
-      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: cells
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: t1, t2
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :) :: cbuf
+      INTEGER                                            :: gj, gk, handle, i, icount, ik, iP, iu, jcell, &
+                                                            jk, jmu, kcell, knu, m0, mu_n, nao, &
+                                                            natom, ncell, nk, nu0, nu_n, nunit, &
+                                                            P0, P_n
+      INTEGER(KIND=int_8)                                :: ntriple
+      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: cells, units
       REAL(KIND=dp)                                      :: rmax
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: block
       REAL(KIND=dp), DIMENSION(3)                        :: rj, rk, rP
-      TYPE(coulomb_integral_context_type)                :: context
       TYPE(mp_para_env_type), POINTER                    :: para_env
 
       CALL timeset(routineN, handle)
       CALL get_qs_env(qs_env, para_env=para_env)
       natom = kp%natom
       nk = kp%nk
+      nao = orb%nbf
       rmax = MAXVAL(ri%radius) + MAXVAL(orb%radius) + op_range + &
              2.0_dp*MAXVAL([(NORM2(kp%ratom(:, i)), i=1, natom)])
       CALL lattice_cells(kp%hmat, rmax, cells)
       ncell = SIZE(cells, 2)
       CALL init_md_ftable(2*(ri%maxl + 2*orb%maxl) + 8)
-      CALL coulomb_integral_init(context, max_am_3c=MAX(ri%maxl, orb%maxl), derivative_order=0, &
-                                 library=library_libint)
-      ALLOCATE (phj(nk), phk(nk))
-      b = z_zero
-      icount = 0
-      DO iP = 1, natom
-         P0 = ri%first(iP)
-         P_n = ri%nsgf(iP)
-         rP = kp%ratom(:, iP)
-         DO jmu = 1, natom
-            m0 = orb%first(jmu)
-            mu_n = orb%nsgf(jmu)
-            DO jcell = 1, ncell
-               rj = kp%ratom(:, jmu) + MATMUL(kp%hmat, REAL(cells(:, jcell), dp))
-               IF (NORM2(rj - rP) > ri%radius(iP) + orb%radius(jmu) + op_range) CYCLE
-               icount = icount + 1
-               IF (MODULO(icount, para_env%num_pe) /= para_env%mepos) CYCLE
-               DO ik = 1, nk
-                  phj(ik) = EXP(CMPLX(0.0_dp, -twopi*DOT_PRODUCT(kp%xkp(:, ik), REAL(cells(:, jcell), dp)), &
-                                      KIND=dp))
-               END DO
-               DO knu = 1, natom
-                  nu0 = orb%first(knu)
-                  nu_n = orb%nsgf(knu)
-                  DO kcell = 1, ncell
-                     rk = kp%ratom(:, knu) + MATMUL(kp%hmat, REAL(cells(:, kcell), dp))
-                     IF (NORM2(rk - rj) > orb%radius(jmu) + orb%radius(knu)) CYCLE
-                     IF (NORM2(rk - rP) > ri%radius(iP) + orb%radius(knu) + op_range) CYCLE
-                     DO jk = 1, nk
-                        phk(jk) = EXP(CMPLX(0.0_dp, twopi*DOT_PRODUCT(kp%xkp(:, jk), &
-                                                                       REAL(cells(:, kcell), dp)), KIND=dp))
-                     END DO
-                     ALLOCATE (block(mu_n, nu_n, P_n))
-                     CALL contracted_3c(context, orb, orb, ri, jmu, knu, iP, rj, rk, rP, op, block)
-                     DO jk = 1, nk
-                        DO ik = 1, nk
-                           DO k = 1, P_n
-                              DO j = 1, nu_n
-                                 DO i = 1, mu_n
-                                    b(m0 + i - 1, nu0 + j - 1, P0 + k - 1, ik, jk) = &
-                                       b(m0 + i - 1, nu0 + j - 1, P0 + k - 1, ik, jk) + &
-                                       phj(ik)*phk(jk)*block(i, j, k)
-                                 END DO
-                              END DO
-                           END DO
-                        END DO
-                     END DO
-                     DEALLOCATE (block)
-                  END DO
+
+      ! work units (P atom, mu atom, mu cell) of this rank; P always sits in the home cell
+      DO i = 1, 2
+         nunit = 0
+         icount = 0
+         DO iP = 1, natom
+            DO jmu = 1, natom
+               DO jcell = 1, ncell
+                  rj = kp%ratom(:, jmu) + MATMUL(kp%hmat, REAL(cells(:, jcell), dp))
+                  IF (NORM2(rj - kp%ratom(:, iP)) > ri%radius(iP) + orb%radius(jmu) + op_range) CYCLE
+                  icount = icount + 1
+                  IF (MODULO(icount - 1, para_env%num_pe) /= para_env%mepos) CYCLE
+                  nunit = nunit + 1
+                  IF (i == 2) units(:, nunit) = [iP, jmu, jcell]
                END DO
             END DO
          END DO
+         IF (i == 1) ALLOCATE (units(3, MAX(nunit, 1)))
       END DO
+
+      b = z_zero
+      ntriple = 0
+      ! For one unit, first sum the k' phases over the nu images, then apply the k phase once:
+      ! B(k,k') += exp(-2 pi i k.Rj) sum_Rk exp(2 pi i k'.Rk) (P,0|op|mu,Rj nu,Rk)
+!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP SHARED(nunit, units, cells, kp, ri, orb, op, op_range, b, nk, nao, natom, ncell) &
+!$OMP PRIVATE(iu, iP, jmu, jcell, knu, kcell, ik, jk, m0, mu_n, nu0, nu_n, P0, P_n, gj, gk, &
+!$OMP         rP, rj, rk, phj, phk, cbuf, block) &
+!$OMP REDUCTION(+:ntriple)
+      BLOCK
+         ! a BLOCK-local context is default-initialized in every thread
+         TYPE(coulomb_integral_context_type)             :: context
+      CALL coulomb_integral_init(context, max_am_3c=MAX(ri%maxl, orb%maxl), derivative_order=0, &
+                                 library=library_libint)
+      ALLOCATE (phj(nk), phk(nk))
+!$OMP DO SCHEDULE(DYNAMIC)
+      DO iu = 1, nunit
+         iP = units(1, iu)
+         jmu = units(2, iu)
+         jcell = units(3, iu)
+         P0 = ri%first(iP)
+         P_n = ri%nsgf(iP)
+         m0 = orb%first(jmu)
+         mu_n = orb%nsgf(jmu)
+         rP = kp%ratom(:, iP)
+         rj = kp%ratom(:, jmu) + MATMUL(kp%hmat, REAL(cells(:, jcell), dp))
+         gj = (jmu - 1)*ncell + jcell
+         ALLOCATE (cbuf(mu_n, nao, P_n, nk))
+         cbuf = z_zero
+         DO knu = 1, natom
+            nu0 = orb%first(knu)
+            nu_n = orb%nsgf(knu)
+            DO kcell = 1, ncell
+               ! mu <-> nu symmetry: only (nu, Rk) >= (mu, Rj); the rest follows from
+               ! B(nu,mu,P,k,k') = conj(B(mu,nu,P,k',k)) after the loop
+               gk = (knu - 1)*ncell + kcell
+               IF (gk < gj) CYCLE
+               rk = kp%ratom(:, knu) + MATMUL(kp%hmat, REAL(cells(:, kcell), dp))
+               IF (NORM2(rk - rj) > orb%radius(jmu) + orb%radius(knu)) CYCLE
+               IF (NORM2(rk - rP) > ri%radius(iP) + orb%radius(knu) + op_range) CYCLE
+               ALLOCATE (block(mu_n, nu_n, P_n))
+               CALL contracted_3c(context, orb, orb, ri, jmu, knu, iP, rj, rk, rP, op, op_range, block)
+               IF (gk == gj) block = 0.5_dp*block
+               ntriple = ntriple + 1
+               DO jk = 1, nk
+                  phk(jk) = EXP(CMPLX(0.0_dp, twopi*DOT_PRODUCT(kp%xkp(:, jk), REAL(cells(:, kcell), dp)), &
+                                      KIND=dp))
+                  cbuf(:, nu0:nu0 + nu_n - 1, :, jk) = cbuf(:, nu0:nu0 + nu_n - 1, :, jk) + phk(jk)*block
+               END DO
+               DEALLOCATE (block)
+            END DO
+         END DO
+         DO ik = 1, nk
+            phj(ik) = EXP(CMPLX(0.0_dp, -twopi*DOT_PRODUCT(kp%xkp(:, ik), REAL(cells(:, jcell), dp)), KIND=dp))
+         END DO
+!$OMP CRITICAL(lrlosc_3c_add)
+         DO jk = 1, nk
+            DO ik = 1, nk
+               b(m0:m0 + mu_n - 1, :, P0:P0 + P_n - 1, ik, jk) = &
+                  b(m0:m0 + mu_n - 1, :, P0:P0 + P_n - 1, ik, jk) + phj(ik)*cbuf(:, :, :, jk)
+            END DO
+         END DO
+!$OMP END CRITICAL(lrlosc_3c_add)
+         DEALLOCATE (cbuf)
+      END DO
+!$OMP END DO
+      CALL coulomb_integral_cleanup(context)
+      END BLOCK
+      DEALLOCATE (phj, phk)
+!$OMP END PARALLEL
+
+      CALL para_env%sum(ntriple)
       DO jk = 1, nk
          DO ik = 1, nk
             CALL para_env%sum(b(:, :, :, ik, jk))
          END DO
       END DO
-      CALL coulomb_integral_cleanup(context)
-      DEALLOCATE (cells, phj, phk)
+      ! complete the mu <-> nu half: B(nu,mu,P,k,k') += conj(B_half(mu,nu,P,k',k))
+      ALLOCATE (t1(nao, nao), t2(nao, nao))
+      DO jk = 1, nk
+         DO ik = 1, jk
+            DO i = 1, SIZE(b, 3)
+               t1(:, :) = b(:, :, i, ik, jk)
+               t2(:, :) = b(:, :, i, jk, ik)
+               b(:, :, i, ik, jk) = t1 + CONJG(TRANSPOSE(t2))
+               IF (ik /= jk) b(:, :, i, jk, ik) = t2 + CONJG(TRANSPOSE(t1))
+            END DO
+         END DO
+      END DO
+      DEALLOCATE (t1, t2)
+      IF (para_env%is_source()) WRITE (*, '(T3,A,T56,I25)') "LRLOSC| three-centre atom/cell triples", ntriple
+      DEALLOCATE (cells, units)
       CALL timestop(handle)
    END SUBROUTINE lrlosc_build_3c
 
@@ -501,14 +559,16 @@ CONTAINS
 !> \param rb ...
 !> \param rc ...
 !> \param op ...
+!> \param op_range ...
 !> \param block (nsgf_a, nsgf_b, nsgf_c)
 ! **************************************************************************************************
-   SUBROUTINE contracted_3c(context, basa, basb, basc, iat, jat, kat, ra, rb, rc, op, block)
+   SUBROUTINE contracted_3c(context, basa, basb, basc, iat, jat, kat, ra, rb, rc, op, op_range, block)
       TYPE(coulomb_integral_context_type), INTENT(INOUT) :: context
       TYPE(lrlosc_basis_type), INTENT(IN)                :: basa, basb, basc
       INTEGER, INTENT(IN)                                :: iat, jat, kat
       REAL(KIND=dp), DIMENSION(3), INTENT(IN)            :: ra, rb, rc
       TYPE(coulomb_operator_type), INTENT(IN)            :: op
+      REAL(KIND=dp), INTENT(IN)                          :: op_range
       REAL(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)     :: block
 
       INTEGER                                            :: ic, iset, jset, kset, ncoa, ncob, ncoc, &
@@ -549,6 +609,8 @@ CONTAINS
             ncob = npgfb(jset)*ncoset(lb_max(jset))
             sb = first_sgfb(1, jset)
             DO kset = 1, nsetc
+               IF (set_radius_a(iset) + set_radius_c(kset) + op_range < dac) CYCLE
+               IF (set_radius_b(jset) + set_radius_c(kset) + op_range < dbc) CYCLE
                ncoc = npgfc(kset)*ncoset(lc_max(kset))
                sc = first_sgfc(1, kset)
                IF (ncoa*ncob*ncoc == 0) CYCLE

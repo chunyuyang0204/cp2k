@@ -12,6 +12,9 @@
 !>        with analytic gradients of the Bloch products. f_aa is the alpha-alpha kernel in the
 !>        variables (rho_a, grad rho_a) at rho_a = rho_b = rho/2, assembled by the chain rule from
 !>        the CP2K LSD functional derivatives with respect to rho, rho_a, |grad rho_a|, |grad rho|.
+!>        Two quadratures: the CP2K plane-wave grid with the SCF density (GPW only), or atom-centred
+!>        Becke grids (radial x Lebedev, periodic images in the partition) with the density built
+!>        from the k-point MOs, which also covers all-electron GAPW references.
 !> \par History
 !>       2026.11 created
 ! **************************************************************************************************
@@ -21,14 +24,20 @@ MODULE lrlosc_xc
                                               gto_basis_set_type
    USE cp_array_utils,                  ONLY: cp_3d_r_cp_type
    USE input_section_types,             ONLY: section_vals_get_subs_vals,&
-                                              section_vals_type
+                                              section_vals_type,&
+                                              section_vals_val_get
    USE kinds,                           ONLY: dp
    USE lrlosc_integrals,                ONLY: lrlosc_basis_type
    USE lrlosc_linalg,                   ONLY: z_one,&
                                               z_zero,&
                                               zmm
-   USE lrlosc_types,                    ONLY: lrlosc_kp_type
-   USE mathconstants,                   ONLY: twopi
+   USE lebedev,                         ONLY: get_number_of_lebedev_grid,&
+                                              lebedev_grid
+   USE lrlosc_types,                    ONLY: lrlosc_control_type,&
+                                              lrlosc_kp_type,&
+                                              lrlosc_xc_grid_atomic
+   USE mathconstants,                   ONLY: pi,&
+                                              twopi
    USE message_passing,                 ONLY: mp_para_env_type
    USE orbital_pointers,                ONLY: coset,&
                                               ncoset
@@ -42,17 +51,25 @@ MODULE lrlosc_xc
                                               qs_environment_type
    USE qs_rho_types,                    ONLY: qs_rho_get,&
                                               qs_rho_type
-   USE xc,                              ONLY: xc_prep_2nd_deriv
+   USE xc,                              ONLY: divide_by_norm_drho,&
+                                              xc_prep_2nd_deriv
+   USE xc_atom,                         ONLY: fill_rho_set,&
+                                              xc_rho_set_atom_update
+   USE xc_derivatives,                  ONLY: xc_functionals_eval,&
+                                              xc_functionals_get_needs
    USE xc_derivative_desc,              ONLY: deriv_norm_drho,&
                                               deriv_norm_drhoa,&
                                               deriv_rho,&
                                               deriv_rhoa
    USE xc_derivative_set_types,         ONLY: xc_derivative_set_type,&
+                                              xc_dset_create,&
                                               xc_dset_get_derivative,&
                                               xc_dset_release
    USE xc_derivative_types,             ONLY: xc_derivative_get,&
                                               xc_derivative_type
-   USE xc_rho_set_types,                ONLY: xc_rho_set_get,&
+   USE xc_rho_cflags_types,             ONLY: xc_rho_cflags_type
+   USE xc_rho_set_types,                ONLY: xc_rho_set_create,&
+                                              xc_rho_set_get,&
                                               xc_rho_set_release,&
                                               xc_rho_set_type
 #include "./base/base_uses.f90"
@@ -79,115 +96,79 @@ CONTAINS
 !> \param kp ...
 !> \param orb ...
 !> \param c_lo ...
+!> \param ctrl quadrature selection (XC_GRID, XC_RADIAL_POINTS, XC_ANGULAR_POINTS)
 !> \param kappa_xc ...
 !> \param charges optional cell integrals (1/Nk) sum_k int |phi_k,i|^2 on the grid
+!> \param unit_nr ...
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_xc_curvature(qs_env, kp, orb, c_lo, kappa_xc, charges)
+   SUBROUTINE lrlosc_xc_curvature(qs_env, kp, orb, c_lo, ctrl, kappa_xc, charges, unit_nr)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_basis_type), INTENT(IN)                :: orb
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: c_lo
+      TYPE(lrlosc_control_type), INTENT(IN)              :: ctrl
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)  :: kappa_xc
       REAL(KIND=dp), DIMENSION(:), INTENT(OUT), OPTIONAL :: charges
+      INTEGER, INTENT(IN)                                :: unit_nr
 
       CHARACTER(len=*), PARAMETER :: routineN = 'lrlosc_xc_curvature'
 
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: frho, rq
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: ao, kxc_loc, lo
       INTEGER                                            :: handle, i, ib, ik, ikq, ip, iq, ix, iy, &
-                                                            j, k, nao, nb, nk, nlo, npt, o
-      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: cells, pts
-      INTEGER, DIMENSION(2, 3)                           :: bo
+                                                            nao, nb, nk, nlo, npt, o
+      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: cells
       LOGICAL                                            :: gga
-      REAL(KIND=dp)                                      :: drho_cut, dvol, rmax
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: chg_loc, my_charges
+      REAL(KIND=dp)                                      :: nel, rmax, vol
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: chg_loc, my_charges, wts
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: rho4, xyz
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: fker
-      REAL(KIND=dp), DIMENSION(3, 3)                     :: dh
-      REAL(KIND=dp), DIMENSION(:, :, :), POINTER         :: norm_drhoa
-      TYPE(cp_3d_r_cp_type), DIMENSION(3)                :: drhoa
-      TYPE(deriv_ptr_type), DIMENSION(nderiv)            :: d
       TYPE(mp_para_env_type), POINTER                    :: para_env
-      TYPE(pw_env_type), POINTER                         :: pw_env
-      TYPE(pw_pool_type), POINTER                        :: pw_pool
-      TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: rho_r, rho_r2
-      TYPE(pw_r3d_rs_type), POINTER                      :: weights
-      TYPE(qs_rho_type), POINTER                         :: rho
       TYPE(section_vals_type), POINTER                   :: input, xc_section
-      TYPE(xc_derivative_set_type)                       :: deriv_set
-      TYPE(xc_rho_set_type)                              :: rho_set
 
       CALL timeset(routineN, handle)
-      NULLIFY (para_env, pw_env, pw_pool, rho_r, rho, input, xc_section, weights, norm_drhoa)
-      CALL get_qs_env(qs_env, para_env=para_env, pw_env=pw_env, rho=rho, input=input)
+      NULLIFY (para_env, input, xc_section)
+      CALL get_qs_env(qs_env, para_env=para_env, input=input)
       xc_section => section_vals_get_subs_vals(input, "DFT%XC")
-      CALL pw_env_get(pw_env, auxbas_pw_pool=pw_pool)
-      CALL qs_rho_get(rho, rho_r=rho_r)
-
       nk = kp%nk
       nao = kp%nao
       nlo = SIZE(c_lo, 2)
 
-      ! spin-polarized parent density rho_a = rho_b = rho/2 and its second derivatives
-      ALLOCATE (rho_r2(2))
-      DO i = 1, 2
-         CALL pw_pool%create_pw(rho_r2(i))
-         CALL pw_copy(rho_r(1), rho_r2(i))
-         CALL pw_scale(rho_r2(i), 0.5_dp)
-      END DO
-      CALL xc_prep_2nd_deriv(deriv_set, rho_set, rho_r2, pw_pool, weights, xc_section)
-      CALL get_deriv(deriv_set, [deriv_rhoa, deriv_rhoa], d(1)%p)
-      CALL get_deriv(deriv_set, [deriv_rhoa, deriv_rho], d(2)%p)
-      CALL get_deriv(deriv_set, [deriv_rho, deriv_rho], d(3)%p)
-      CALL get_deriv(deriv_set, [deriv_rhoa, deriv_norm_drhoa], d(4)%p)
-      CALL get_deriv(deriv_set, [deriv_rho, deriv_norm_drhoa], d(5)%p)
-      CALL get_deriv(deriv_set, [deriv_rhoa, deriv_norm_drho], d(6)%p)
-      CALL get_deriv(deriv_set, [deriv_rho, deriv_norm_drho], d(7)%p)
-      CALL get_deriv(deriv_set, [deriv_norm_drhoa, deriv_norm_drhoa], d(8)%p)
-      CALL get_deriv(deriv_set, [deriv_norm_drhoa, deriv_norm_drho], d(9)%p)
-      CALL get_deriv(deriv_set, [deriv_norm_drho, deriv_norm_drho], d(10)%p)
-      CALL get_deriv(deriv_set, [deriv_norm_drhoa], d(11)%p)
-      CALL get_deriv(deriv_set, [deriv_norm_drho], d(12)%p)
-      gga = .FALSE.
-      DO i = 4, nderiv
-         IF (ASSOCIATED(d(i)%p)) gga = .TRUE.
-      END DO
-      CALL xc_rho_set_get(rho_set, drho_cutoff=drho_cut)
-      IF (gga) CALL xc_rho_set_get(rho_set, drhoa=drhoa, norm_drhoa=norm_drhoa)
+      ! quadrature points (this rank's share), weights and the 4 x 4 kernel at every point
+      IF (ctrl%xc_grid == lrlosc_xc_grid_atomic) THEN
+         CALL atomic_points(kp, para_env, ctrl%xc_nrad, ctrl%xc_nang, xyz, wts)
+         npt = SIZE(wts)
+         ALLOCATE (rho4(4, npt), fker(4, 4, npt))
+         CALL density_on_points(kp, orb, xyz, rho4)
+         CALL point_kernel(xc_section, rho4, fker, gga)
+         vol = SUM(wts)
+         nel = 2.0_dp*SUM(wts*rho4(1, :))
+         CALL para_env%sum(vol)
+         CALL para_env%sum(nel)
+         IF (unit_nr > 0) THEN
+            WRITE (unit_nr, '(T3,A,T56,2I12)') "LRLOSC| XC atomic grid: radial x angular points", &
+               ctrl%xc_nrad, ctrl%xc_nang
+            WRITE (unit_nr, '(T3,A,T56,2F12.6)') "LRLOSC| XC atomic grid: volume / cell volume", vol, kp%volume
+            WRITE (unit_nr, '(T3,A,T56,F25.8)') "LRLOSC| XC atomic grid: electrons per cell", nel
+         END IF
+         DEALLOCATE (rho4)
+      ELSE
+         CALL pw_points_and_kernel(qs_env, xc_section, xyz, wts, fker, gga)
+         npt = SIZE(wts)
+      END IF
 
-      bo = rho_r(1)%pw_grid%bounds_local
-      dh = rho_r(1)%pw_grid%dh
-      dvol = rho_r(1)%pw_grid%dvol
-
-      ! local grid points and the 4 x 4 kernel at each of them
-      npt = PRODUCT(bo(2, :) - bo(1, :) + 1)
-      ALLOCATE (pts(3, npt), fker(4, 4, npt))
-      ip = 0
-      DO k = bo(1, 3), bo(2, 3)
-         DO j = bo(1, 2), bo(2, 2)
-            DO i = bo(1, 1), bo(2, 1)
-               ip = ip + 1
-               ! grid point r = dh (index - global lower bound), as everywhere in CP2K
-               pts(:, ip) = [i, j, k] - rho_r(1)%pw_grid%bounds(1, :)
-               CALL kernel_at(i, j, k, fker(:, :, ip))
-            END DO
-         END DO
+      rmax = MAXVAL(orb%radius) + MAXVAL([(NORM2(kp%ratom(:, i)), i=1, kp%natom)])
+      DO ip = 1, npt
+         rmax = MAX(rmax, MAXVAL(orb%radius) + NORM2(xyz(:, ip)) + MAXVAL([(NORM2(kp%ratom(:, i)), i=1, kp%natom)]))
       END DO
-      CALL xc_rho_set_release(rho_set, pw_pool)
-      CALL xc_dset_release(deriv_set)
-      DO i = 1, 2
-         CALL pw_pool%give_back_pw(rho_r2(i))
-      END DO
-      DEALLOCATE (rho_r2)
-
-      rmax = MAXVAL(orb%radius) + SQRT(SUM(kp%hmat**2)) + MAXVAL([(NORM2(kp%ratom(:, i)), i=1, kp%natom)])
       CALL lrlosc_cells_within(kp%hmat, rmax, cells)
 
       ALLOCATE (my_charges(nlo))
       my_charges = 0.0_dp
       kappa_xc = z_zero
-      ! grid batches are independent: every thread keeps its own buffers and partial sums
+      ! batches of points are independent: every thread keeps its own buffers and partial sums
 !$OMP PARALLEL DEFAULT(NONE) &
-!$OMP SHARED(npt, nk, nao, nlo, kp, orb, cells, dh, pts, gga, c_lo, dvol, fker, kappa_xc, my_charges) &
+!$OMP SHARED(npt, nk, nao, nlo, kp, orb, cells, xyz, wts, gga, c_lo, fker, kappa_xc, my_charges) &
 !$OMP PRIVATE(ib, nb, ik, ix, iy, o, i, iq, ikq, ip, ao, lo, rq, frho, kxc_loc, chg_loc)
       ALLOCATE (ao(batch_size, nao, 4), lo(4*batch_size, nlo, nk), rq(4*batch_size, nlo), &
                 frho(4*batch_size, nlo), kxc_loc(nlo, nlo, nk), chg_loc(nlo))
@@ -199,14 +180,14 @@ CONTAINS
          ! LO values and gradients at every k: lo((x-1)*batch + p, i, k)
          lo = z_zero
          DO ik = 1, nk
-            CALL lrlosc_bloch_ao(kp, orb, cells, dh, pts(:, ib:ib + nb - 1), kp%xkp(:, ik), gga, ao)
+            CALL lrlosc_bloch_ao(kp, orb, cells, xyz(:, ib:ib + nb - 1), kp%xkp(:, ik), gga, ao)
             DO ix = 1, 4
                IF (ix > 1 .AND. .NOT. gga) EXIT
                o = (ix - 1)*batch_size
                CALL zmm('N', 'N', ao(1:nb, :, ix), c_lo(:, :, ik), lo(o + 1:o + nb, :, ik))
             END DO
             DO i = 1, nlo
-               chg_loc(i) = chg_loc(i) + dvol*SUM(ABS(lo(1:nb, i, ik))**2)/REAL(nk, dp)
+               chg_loc(i) = chg_loc(i) + SUM(wts(ib:ib + nb - 1)*ABS(lo(1:nb, i, ik))**2)/REAL(nk, dp)
             END DO
          END DO
          DO iq = 1, nk
@@ -225,17 +206,19 @@ CONTAINS
                END IF
             END DO
             rq = rq/REAL(nk, dp)
+            ! weighted kernel times rho
             frho = z_zero
             DO ip = 1, nb
                DO ix = 1, 4
                   DO iy = 1, 4
                      IF (fker(ix, iy, ib + ip - 1) == 0.0_dp) CYCLE
                      frho((ix - 1)*batch_size + ip, :) = frho((ix - 1)*batch_size + ip, :) + &
-                                                         fker(ix, iy, ib + ip - 1)*rq((iy - 1)*batch_size + ip, :)
+                                                         wts(ib + ip - 1)*fker(ix, iy, ib + ip - 1)* &
+                                                         rq((iy - 1)*batch_size + ip, :)
                   END DO
                END DO
             END DO
-            CALL zmm('C', 'N', rq, frho, kxc_loc(:, :, iq), alpha=CMPLX(dvol, 0.0_dp, KIND=dp), beta=z_one)
+            CALL zmm('C', 'N', rq, frho, kxc_loc(:, :, iq), beta=z_one)
          END DO
       END DO
 !$OMP END DO
@@ -252,73 +235,430 @@ CONTAINS
       END DO
       IF (PRESENT(charges)) charges(:) = my_charges
 
-      DEALLOCATE (pts, fker, cells, my_charges)
+      DEALLOCATE (xyz, wts, fker, cells, my_charges)
       CALL timestop(handle)
-
-   CONTAINS
+   END SUBROUTINE lrlosc_xc_curvature
 
 ! **************************************************************************************************
-!> \brief alpha-alpha kernel in (rho_a, d_x rho_a, d_y rho_a, d_z rho_a) at one grid point
-!> \param i ...
-!> \param j ...
-!> \param k ...
-!> \param f ...
+!> \brief Points of the CP2K plane-wave grid, weights dvol and the kernel of the SCF density
+!> \param qs_env ...
+!> \param xc_section ...
+!> \param xyz ...
+!> \param wts ...
+!> \param fker ...
+!> \param gga ...
 ! **************************************************************************************************
-      SUBROUTINE kernel_at(i, j, k, f)
-         INTEGER, INTENT(IN)                             :: i, j, k
-         REAL(KIND=dp), DIMENSION(4, 4), INTENT(OUT)     :: f
+   SUBROUTINE pw_points_and_kernel(qs_env, xc_section, xyz, wts, fker, gga)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(section_vals_type), POINTER                   :: xc_section
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: xyz
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: wts
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: fker
+      LOGICAL, INTENT(OUT)                               :: gga
 
-         INTEGER                                         :: m, x, y
-         REAL(KIND=dp)                                   :: e_g, e_ga, e_gag, e_gaga, e_gg, ga, gae, &
-                                                            gt, gte, r_g, r_ga
-         REAL(KIND=dp), DIMENSION(3)                     :: na
-         REAL(KIND=dp), DIMENSION(nderiv)                :: v
+      INTEGER                                            :: i, ip, j, k, m, npt
+      INTEGER, DIMENSION(2, 3)                           :: bo
+      REAL(KIND=dp)                                      :: drho_cut
+      REAL(KIND=dp), DIMENSION(3)                        :: gvec
+      REAL(KIND=dp), DIMENSION(nderiv)                   :: v
+      REAL(KIND=dp), DIMENSION(:, :, :), POINTER         :: norm_drhoa
+      TYPE(cp_3d_r_cp_type), DIMENSION(3)                :: drhoa
+      TYPE(deriv_ptr_type), DIMENSION(nderiv)            :: d
+      TYPE(pw_env_type), POINTER                         :: pw_env
+      TYPE(pw_pool_type), POINTER                        :: pw_pool
+      TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: rho_r, rho_r2
+      TYPE(pw_r3d_rs_type), POINTER                      :: weights
+      TYPE(qs_rho_type), POINTER                         :: rho
+      TYPE(xc_derivative_set_type)                       :: deriv_set
+      TYPE(xc_rho_set_type)                              :: rho_set
 
-         v = 0.0_dp
-         DO m = 1, nderiv
-            IF (ASSOCIATED(d(m)%p)) v(m) = d(m)%p(i, j, k)
-         END DO
-         f = 0.0_dp
-         ! d rho_a = d rho = delta
-         f(1, 1) = v(1) + 2.0_dp*v(2) + v(3)
-         IF (.NOT. gga) RETURN
-         ga = norm_drhoa(i, j, k)
-         ! closed shell: grad rho = 2 grad rho_a, so both unit vectors coincide
-         gt = 2.0_dp*ga
-         ! xc_prep_2nd_deriv divided every derivative once per gradient variable by MAX(|grad|, cutoff)
-         ! (divide_by_norm_drho); undo exactly that. The first derivatives are needed as e_g/g, whose
-         ! limit 2 de/dsigma stays finite for a vanishing gradient (e.g. at a nucleus).
-         gae = MAX(ga, drho_cut)
-         gte = MAX(gt, drho_cut)
-         IF (ga > 0.0_dp) THEN
-            e_ga = v(11)*gae/ga
-            e_g = v(12)*gte/gt
-         ELSE
-            e_ga = 0.0_dp
-            e_g = 0.0_dp
-         END IF
-         DO x = 1, 3
-            f(x + 1, x + 1) = e_ga + e_g
-         END DO
-         IF (ga <= 0.0_dp) RETURN
-         DO x = 1, 3
-            na(x) = drhoa(x)%array(i, j, k)/ga
-         END DO
-         r_ga = (v(4) + v(5))*gae
-         r_g = (v(6) + v(7))*gte
-         e_gaga = v(8)*gae*gae
-         e_gag = v(9)*gae*gte
-         e_gg = v(10)*gte*gte
-         DO x = 1, 3
-            f(1, x + 1) = (r_ga + r_g)*na(x)
-            f(x + 1, 1) = f(1, x + 1)
-            DO y = 1, 3
-               f(x + 1, y + 1) = f(x + 1, y + 1) + (e_gaga + 2.0_dp*e_gag + e_gg - e_ga - e_g)*na(x)*na(y)
+      NULLIFY (pw_env, pw_pool, rho_r, rho, weights, norm_drhoa)
+      CALL get_qs_env(qs_env, pw_env=pw_env, rho=rho)
+      CALL pw_env_get(pw_env, auxbas_pw_pool=pw_pool)
+      CALL qs_rho_get(rho, rho_r=rho_r)
+      ! spin-polarized parent density rho_a = rho_b = rho/2 and its second derivatives
+      ALLOCATE (rho_r2(2))
+      DO i = 1, 2
+         CALL pw_pool%create_pw(rho_r2(i))
+         CALL pw_copy(rho_r(1), rho_r2(i))
+         CALL pw_scale(rho_r2(i), 0.5_dp)
+      END DO
+      CALL xc_prep_2nd_deriv(deriv_set, rho_set, rho_r2, pw_pool, weights, xc_section)
+      CALL get_derivs(deriv_set, d, gga)
+      CALL xc_rho_set_get(rho_set, drho_cutoff=drho_cut)
+      IF (gga) CALL xc_rho_set_get(rho_set, drhoa=drhoa, norm_drhoa=norm_drhoa)
+
+      bo = rho_r(1)%pw_grid%bounds_local
+      npt = PRODUCT(bo(2, :) - bo(1, :) + 1)
+      ALLOCATE (xyz(3, npt), wts(npt), fker(4, 4, npt))
+      wts(:) = rho_r(1)%pw_grid%dvol
+      ip = 0
+      DO k = bo(1, 3), bo(2, 3)
+         DO j = bo(1, 2), bo(2, 2)
+            DO i = bo(1, 1), bo(2, 1)
+               ip = ip + 1
+               ! grid point r = dh (index - global lower bound), as everywhere in CP2K
+               xyz(:, ip) = MATMUL(rho_r(1)%pw_grid%dh, REAL([i, j, k] - rho_r(1)%pw_grid%bounds(1, :), dp))
+               v = 0.0_dp
+               DO m = 1, nderiv
+                  IF (ASSOCIATED(d(m)%p)) v(m) = d(m)%p(i, j, k)
+               END DO
+               gvec = 0.0_dp
+               IF (gga) gvec = [drhoa(1)%array(i, j, k), drhoa(2)%array(i, j, k), drhoa(3)%array(i, j, k)]
+               CALL assemble_kernel(v, gvec, drho_cut, gga, fker(:, :, ip))
             END DO
          END DO
-      END SUBROUTINE kernel_at
+      END DO
+      CALL xc_rho_set_release(rho_set, pw_pool)
+      CALL xc_dset_release(deriv_set)
+      DO i = 1, 2
+         CALL pw_pool%give_back_pw(rho_r2(i))
+      END DO
+      DEALLOCATE (rho_r2)
+   END SUBROUTINE pw_points_and_kernel
 
-   END SUBROUTINE lrlosc_xc_curvature
+! **************************************************************************************************
+!> \brief Derivative arrays of the kernel: (ra,ra) (ra,r) (r,r) (ra,ga) (r,ga) (ra,g) (r,g) (ga,ga)
+!>        (ga,g) (g,g) (ga) (g), with r = rho, ra = rho_a, g = |grad rho|, ga = |grad rho_a|
+!> \param deriv_set ...
+!> \param d ...
+!> \param gga ...
+! **************************************************************************************************
+   SUBROUTINE get_derivs(deriv_set, d, gga)
+      TYPE(xc_derivative_set_type), INTENT(IN)           :: deriv_set
+      TYPE(deriv_ptr_type), DIMENSION(nderiv)            :: d
+      LOGICAL, INTENT(OUT)                               :: gga
+
+      INTEGER                                            :: i
+
+      CALL get_deriv(deriv_set, [deriv_rhoa, deriv_rhoa], d(1)%p)
+      CALL get_deriv(deriv_set, [deriv_rhoa, deriv_rho], d(2)%p)
+      CALL get_deriv(deriv_set, [deriv_rho, deriv_rho], d(3)%p)
+      CALL get_deriv(deriv_set, [deriv_rhoa, deriv_norm_drhoa], d(4)%p)
+      CALL get_deriv(deriv_set, [deriv_rho, deriv_norm_drhoa], d(5)%p)
+      CALL get_deriv(deriv_set, [deriv_rhoa, deriv_norm_drho], d(6)%p)
+      CALL get_deriv(deriv_set, [deriv_rho, deriv_norm_drho], d(7)%p)
+      CALL get_deriv(deriv_set, [deriv_norm_drhoa, deriv_norm_drhoa], d(8)%p)
+      CALL get_deriv(deriv_set, [deriv_norm_drhoa, deriv_norm_drho], d(9)%p)
+      CALL get_deriv(deriv_set, [deriv_norm_drho, deriv_norm_drho], d(10)%p)
+      CALL get_deriv(deriv_set, [deriv_norm_drhoa], d(11)%p)
+      CALL get_deriv(deriv_set, [deriv_norm_drho], d(12)%p)
+      gga = .FALSE.
+      DO i = 4, nderiv
+         IF (ASSOCIATED(d(i)%p)) gga = .TRUE.
+      END DO
+   END SUBROUTINE get_derivs
+
+! **************************************************************************************************
+!> \brief alpha-alpha kernel in (rho_a, d_x rho_a, d_y rho_a, d_z rho_a) from the derivative values v
+!>        (after divide_by_norm_drho) and grad rho_a at one point
+!> \param v ...
+!> \param gvec ...
+!> \param drho_cut ...
+!> \param gga ...
+!> \param f ...
+! **************************************************************************************************
+   PURE SUBROUTINE assemble_kernel(v, gvec, drho_cut, gga, f)
+      REAL(KIND=dp), DIMENSION(nderiv), INTENT(IN)       :: v
+      REAL(KIND=dp), DIMENSION(3), INTENT(IN)            :: gvec
+      REAL(KIND=dp), INTENT(IN)                          :: drho_cut
+      LOGICAL, INTENT(IN)                                :: gga
+      REAL(KIND=dp), DIMENSION(4, 4), INTENT(OUT)        :: f
+
+      INTEGER                                            :: x, y
+      REAL(KIND=dp)                                      :: e_g, e_ga, e_gag, e_gaga, e_gg, ga, gae, &
+                                                            gt, gte, r_g, r_ga
+      REAL(KIND=dp), DIMENSION(3)                        :: na
+
+      f = 0.0_dp
+      ! d rho_a = d rho = delta
+      f(1, 1) = v(1) + 2.0_dp*v(2) + v(3)
+      IF (.NOT. gga) RETURN
+      ga = NORM2(gvec)
+      ! closed shell: grad rho = 2 grad rho_a, so both unit vectors coincide
+      gt = 2.0_dp*ga
+      ! the derivatives were divided once per gradient variable by MAX(|grad|, cutoff)
+      ! (divide_by_norm_drho); undo exactly that. The first derivatives are needed as e_g/g, whose
+      ! limit 2 de/dsigma stays finite for a vanishing gradient (e.g. at a nucleus).
+      gae = MAX(ga, drho_cut)
+      gte = MAX(gt, drho_cut)
+      IF (ga > 0.0_dp) THEN
+         e_ga = v(11)*gae/ga
+         e_g = v(12)*gte/gt
+      ELSE
+         e_ga = 0.0_dp
+         e_g = 0.0_dp
+      END IF
+      DO x = 1, 3
+         f(x + 1, x + 1) = e_ga + e_g
+      END DO
+      IF (ga <= 0.0_dp) RETURN
+      na = gvec/ga
+      r_ga = (v(4) + v(5))*gae
+      r_g = (v(6) + v(7))*gte
+      e_gaga = v(8)*gae*gae
+      e_gag = v(9)*gae*gte
+      e_gg = v(10)*gte*gte
+      DO x = 1, 3
+         f(1, x + 1) = (r_ga + r_g)*na(x)
+         f(x + 1, 1) = f(1, x + 1)
+         DO y = 1, 3
+            f(x + 1, y + 1) = f(x + 1, y + 1) + (e_gaga + 2.0_dp*e_gag + e_gg - e_ga - e_g)*na(x)*na(y)
+         END DO
+      END DO
+   END SUBROUTINE assemble_kernel
+
+! **************************************************************************************************
+!> \brief Kernel at arbitrary points from rho_a and grad rho_a, using the CP2K functionals on a
+!>        point-list density set (the GAPW atom-grid route of the XC module)
+!> \param xc_section ...
+!> \param rho4 (4, npt): rho_a, d_x, d_y, d_z rho_a
+!> \param fker ...
+!> \param gga ...
+! **************************************************************************************************
+   SUBROUTINE point_kernel(xc_section, rho4, fker, gga)
+      TYPE(section_vals_type), POINTER                   :: xc_section
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: rho4
+      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)     :: fker
+      LOGICAL, INTENT(OUT)                               :: gga
+
+      INTEGER                                            :: ip, ispin, m, npt
+      INTEGER, DIMENSION(2, 3)                           :: bo
+      REAL(KIND=dp)                                      :: density_cut, drho_cut, tau_cut
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: rho, tau
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :)  :: drho
+      REAL(KIND=dp), DIMENSION(nderiv)                   :: v
+      TYPE(deriv_ptr_type), DIMENSION(nderiv)            :: d
+      TYPE(section_vals_type), POINTER                   :: xc_fun_section
+      TYPE(xc_derivative_set_type)                       :: deriv_set
+      TYPE(xc_rho_cflags_type)                           :: needs
+      TYPE(xc_rho_set_type)                              :: rho_set
+
+      npt = SIZE(rho4, 2)
+      ! with no local points a single dummy point keeps the GGA flag consistent over the ranks
+      xc_fun_section => section_vals_get_subs_vals(xc_section, "XC_FUNCTIONAL")
+      CALL section_vals_val_get(xc_section, "DENSITY_CUTOFF", r_val=density_cut)
+      CALL section_vals_val_get(xc_section, "GRADIENT_CUTOFF", r_val=drho_cut)
+      CALL section_vals_val_get(xc_section, "TAU_CUTOFF", r_val=tau_cut)
+      needs = xc_functionals_get_needs(xc_fun_section, lsd=.TRUE., calc_potential=.TRUE.)
+      bo(1, :) = 1
+      bo(2, :) = [MAX(npt, 1), 1, 1]
+      CALL xc_dset_create(deriv_set, local_bounds=bo)
+      CALL xc_rho_set_create(rho_set, bo, rho_cutoff=density_cut, drho_cutoff=drho_cut, tau_cutoff=tau_cut)
+      CALL xc_rho_set_atom_update(rho_set, needs, 2, bo)
+      ALLOCATE (rho(bo(2, 1), 1, 2), drho(4, bo(2, 1), 1, 2), tau(bo(2, 1), 1, 2))
+      rho = 0.0_dp
+      drho = 0.0_dp
+      tau = 0.0_dp
+      DO ispin = 1, 2
+         rho(1:npt, 1, ispin) = rho4(1, 1:npt)
+         drho(1:3, 1:npt, 1, ispin) = rho4(2:4, 1:npt)
+         DO ip = 1, npt
+            drho(4, ip, 1, ispin) = NORM2(rho4(2:4, ip))
+         END DO
+      END DO
+      CALL fill_rho_set(rho_set, .TRUE., 2, needs, rho, drho, tau, bo(2, 1), 1)
+      CALL xc_functionals_eval(xc_fun_section, .TRUE., rho_set, deriv_set, 2)
+      CALL divide_by_norm_drho(deriv_set, rho_set, .TRUE.)
+      CALL get_derivs(deriv_set, d, gga)
+      DO ip = 1, npt
+         v = 0.0_dp
+         DO m = 1, nderiv
+            IF (ASSOCIATED(d(m)%p)) v(m) = d(m)%p(ip, 1, 1)
+         END DO
+         CALL assemble_kernel(v, rho4(2:4, ip), drho_cut, gga, fker(:, :, ip))
+      END DO
+      DEALLOCATE (rho, drho, tau)
+      CALL xc_rho_set_release(rho_set)
+      CALL xc_dset_release(deriv_set)
+   END SUBROUTINE point_kernel
+
+! **************************************************************************************************
+!> \brief Parent alpha density rho_a = (1/Nk) sum_k sum_occ |psi|^2 and its gradient at points
+!> \param kp ...
+!> \param orb ...
+!> \param xyz ...
+!> \param rho4 (4, npt)
+! **************************************************************************************************
+   SUBROUTINE density_on_points(kp, orb, xyz, rho4)
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
+      TYPE(lrlosc_basis_type), INTENT(IN)                :: orb
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: xyz
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(OUT)        :: rho4
+
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: psi
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: ao
+      INTEGER                                            :: i, ib, ik, ix, nb, nocc, npt
+      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: cells
+      REAL(KIND=dp)                                      :: rmax
+
+      npt = SIZE(xyz, 2)
+      nocc = kp%nocc
+      rho4 = 0.0_dp
+      IF (npt == 0) RETURN
+      rmax = MAXVAL(orb%radius) + MAXVAL([(NORM2(xyz(:, i)), i=1, npt)]) + &
+             MAXVAL([(NORM2(kp%ratom(:, i)), i=1, kp%natom)])
+      CALL lrlosc_cells_within(kp%hmat, rmax, cells)
+!$OMP PARALLEL DEFAULT(NONE) SHARED(npt, kp, orb, cells, xyz, rho4, nocc) &
+!$OMP PRIVATE(ib, nb, ik, ix, ao, psi)
+      ALLOCATE (ao(batch_size, kp%nao, 4), psi(batch_size*4, nocc))
+!$OMP DO SCHEDULE(DYNAMIC)
+      DO ib = 1, npt, batch_size
+         nb = MIN(batch_size, npt - ib + 1)
+         DO ik = 1, kp%nk
+            CALL lrlosc_bloch_ao(kp, orb, cells, xyz(:, ib:ib + nb - 1), kp%xkp(:, ik), .TRUE., ao)
+            DO ix = 1, 4
+               CALL zmm('N', 'N', ao(1:nb, :, ix), kp%c(:, 1:nocc, ik), &
+                        psi((ix - 1)*batch_size + 1:(ix - 1)*batch_size + nb, :))
+            END DO
+            ! closed shell: occupation 2, i.e. one alpha electron per occupied band
+            rho4(1, ib:ib + nb - 1) = rho4(1, ib:ib + nb - 1) + &
+                                      SUM(ABS(psi(1:nb, :))**2, DIM=2)/REAL(kp%nk, dp)
+            DO ix = 2, 4
+               rho4(ix, ib:ib + nb - 1) = rho4(ix, ib:ib + nb - 1) + 2.0_dp* &
+                                          SUM(REAL(CONJG(psi(1:nb, :))* &
+                                                   psi((ix - 1)*batch_size + 1:(ix - 1)*batch_size + nb, :), dp), &
+                                              DIM=2)/REAL(kp%nk, dp)
+            END DO
+         END DO
+      END DO
+!$OMP END DO
+      DEALLOCATE (ao, psi)
+!$OMP END PARALLEL
+      DEALLOCATE (cells)
+   END SUBROUTINE density_on_points
+
+! **************************************************************************************************
+!> \brief Becke-partitioned atomic quadrature of one cell: for every atom of the home cell a radial
+!>        Gauss-Chebyshev (second kind, Becke mapping r = R (1+x)/(1-x)) times Lebedev grid; the
+!>        fuzzy-cell weights include all periodic images. Points are distributed over the ranks.
+!> \param kp ...
+!> \param para_env ...
+!> \param nrad ...
+!> \param nang ...
+!> \param xyz ...
+!> \param wts ...
+! **************************************************************************************************
+   SUBROUTINE atomic_points(kp, para_env, nrad, nang, xyz, wts)
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+      INTEGER, INTENT(IN)                                :: nrad, nang
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: xyz
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: wts
+
+      REAL(KIND=dp), PARAMETER                           :: rmap = 1.0_dp, wtiny = 1.0E-16_dp
+
+      INTEGER                                            :: c, cc, dd, i, iang, iat, icell, icount, &
+                                                            il, img, ir, n, na, ncand, nimg, pass
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: cand
+      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: cells
+      REAL(KIND=dp)                                      :: dmin, dnn, mu, p, pa, psum, rcut, rimg, &
+                                                            theta, wr, x
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: dist, pc, rr, wrad
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: rimgs
+      REAL(KIND=dp), DIMENSION(3)                        :: r
+
+      ! radial quadrature for int_0^inf g(r) r^2 dr
+      ALLOCATE (rr(nrad), wrad(nrad))
+      DO ir = 1, nrad
+         theta = REAL(ir, dp)*pi/REAL(nrad + 1, dp)
+         x = COS(theta)
+         rr(ir) = rmap*(1.0_dp + x)/(1.0_dp - x)
+         wrad(ir) = pi/REAL(nrad + 1, dp)*SIN(theta)*rr(ir)**2*2.0_dp*rmap/(1.0_dp - x)**2
+      END DO
+      il = get_number_of_lebedev_grid(n=nang)
+      na = lebedev_grid(il)%n
+
+      ! nearest-neighbour distance and all periodic images that can matter
+      CALL lrlosc_cells_within(kp%hmat, 3.0_dp*SQRT(SUM(kp%hmat**2)), cells)
+      dnn = HUGE(1.0_dp)
+      DO iat = 1, kp%natom
+         DO icell = 1, SIZE(cells, 2)
+            DO c = 1, kp%natom
+               IF (c == iat .AND. ALL(cells(:, icell) == 0)) CYCLE
+               r = kp%ratom(:, c) + MATMUL(kp%hmat, REAL(cells(:, icell), dp)) - kp%ratom(:, iat)
+               dnn = MIN(dnn, NORM2(r))
+            END DO
+         END DO
+      END DO
+      rcut = 4.0_dp*dnn + 4.0_dp
+      rimg = rcut + 6.0_dp*dnn + MAXVAL([(NORM2(kp%ratom(:, i)), i=1, kp%natom)])
+      DEALLOCATE (cells)
+      CALL lrlosc_cells_within(kp%hmat, rimg, cells)
+      nimg = kp%natom*SIZE(cells, 2)
+      ALLOCATE (rimgs(3, nimg), dist(nimg), cand(nimg), pc(nimg))
+      img = 0
+      DO icell = 1, SIZE(cells, 2)
+         DO c = 1, kp%natom
+            img = img + 1
+            rimgs(:, img) = kp%ratom(:, c) + MATMUL(kp%hmat, REAL(cells(:, icell), dp))
+         END DO
+      END DO
+
+      DO pass = 1, 2
+         n = 0
+         icount = 0
+         DO iat = 1, kp%natom
+            DO ir = 1, nrad
+               IF (rr(ir) > rcut) CYCLE
+               DO iang = 1, na
+                  icount = icount + 1
+                  IF (MODULO(icount - 1, para_env%num_pe) /= para_env%mepos) CYCLE
+                  r = kp%ratom(:, iat) + rr(ir)*lebedev_grid(il)%r(:, iang)
+                  ! Becke fuzzy cells over the nearby images; the centre atom is image "iat" of cell 0
+                  DO img = 1, nimg
+                     dist(img) = NORM2(r - rimgs(:, img))
+                  END DO
+                  dmin = MINVAL(dist)
+                  IF (rr(ir) > dmin + 3.0_dp*dnn) CYCLE
+                  ncand = 0
+                  DO img = 1, nimg
+                     IF (dist(img) <= dmin + 3.0_dp*dnn) THEN
+                        ncand = ncand + 1
+                        cand(ncand) = img
+                     END IF
+                  END DO
+                  psum = 0.0_dp
+                  pa = 0.0_dp
+                  DO cc = 1, ncand
+                     p = 1.0_dp
+                     DO dd = 1, ncand
+                        IF (dd == cc) CYCLE
+                        mu = (dist(cand(cc)) - dist(cand(dd)))/NORM2(rimgs(:, cand(cc)) - rimgs(:, cand(dd)))
+                        p = p*becke_s(mu)
+                        IF (p == 0.0_dp) EXIT
+                     END DO
+                     pc(cc) = p
+                     psum = psum + p
+                     IF (NORM2(rimgs(:, cand(cc)) - kp%ratom(:, iat)) < 1.0E-10_dp) pa = p
+                  END DO
+                  IF (psum <= 0.0_dp) CYCLE
+                  wr = wrad(ir)*4.0_dp*pi*lebedev_grid(il)%w(iang)*pa/psum
+                  IF (wr < wtiny) CYCLE
+                  n = n + 1
+                  IF (pass == 2) THEN
+                     xyz(:, n) = r
+                     wts(n) = wr
+                  END IF
+               END DO
+            END DO
+         END DO
+         IF (pass == 1) ALLOCATE (xyz(3, n), wts(n))
+      END DO
+      DEALLOCATE (rr, wrad, cells, rimgs, dist, cand, pc)
+   CONTAINS
+      PURE FUNCTION becke_s(m) RESULT(s)
+         REAL(KIND=dp), INTENT(IN)                       :: m
+         REAL(KIND=dp)                                   :: s
+
+         REAL(KIND=dp)                                   :: f
+
+         f = 1.5_dp*m - 0.5_dp*m**3
+         f = 1.5_dp*f - 0.5_dp*f**3
+         f = 1.5_dp*f - 0.5_dp*f**3
+         s = 0.5_dp*(1.0_dp - f)
+      END FUNCTION becke_s
+   END SUBROUTINE atomic_points
 
 ! **************************************************************************************************
 !> \brief Pointer to a derivative array of the set, or NULL
@@ -385,22 +725,20 @@ CONTAINS
 
 ! **************************************************************************************************
 !> \brief Bloch AOs phi_k,mu(r) = sum_T exp(2 pi i k.T) chi_mu(r - R_mu - h T) and gradients at
-!>        grid points r = dh (i, j, k), with indices relative to the global lower bound
+!>        Cartesian points
 !> \param kp ...
 !> \param orb ...
-!> \param cells ...
-!> \param dh ...
-!> \param pts (3, np) grid indices
+!> \param cells lattice vectors T covering |r - R_mu - h T| <= radius for all points
+!> \param xyz (3, np) Cartesian points
 !> \param xk ...
 !> \param do_grad ...
 !> \param ao (batch, nao, 4): value, d/dx, d/dy, d/dz
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_bloch_ao(kp, orb, cells, dh, pts, xk, do_grad, ao)
+   SUBROUTINE lrlosc_bloch_ao(kp, orb, cells, xyz, xk, do_grad, ao)
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_basis_type), INTENT(IN)                :: orb
       INTEGER, DIMENSION(:, :), INTENT(IN)               :: cells
-      REAL(KIND=dp), DIMENSION(3, 3), INTENT(IN)         :: dh
-      INTEGER, DIMENSION(:, :), INTENT(IN)               :: pts
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: xyz
       REAL(KIND=dp), DIMENSION(3), INTENT(IN)            :: xk
       LOGICAL, INTENT(IN)                                :: do_grad
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)  :: ao
@@ -413,7 +751,7 @@ CONTAINS
       REAL(KIND=dp)                                      :: ex, r2
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: prim
       REAL(KIND=dp), DIMENSION(0:12, 3)                  :: pw
-      REAL(KIND=dp), DIMENSION(3)                        :: d, r, rc
+      REAL(KIND=dp), DIMENSION(3)                        :: d, rc
       REAL(KIND=dp), DIMENSION(:), POINTER               :: set_radius
       REAL(KIND=dp), DIMENSION(:, :), POINTER            :: sphi, zet
       TYPE(gto_basis_set_type), POINTER                  :: basis
@@ -426,9 +764,8 @@ CONTAINS
          DO icell = 1, SIZE(cells, 2)
             phase = EXP(CMPLX(0.0_dp, twopi*DOT_PRODUCT(xk, REAL(cells(:, icell), dp)), KIND=dp))
             rc = kp%ratom(:, iat) + MATMUL(kp%hmat, REAL(cells(:, icell), dp))
-            DO ip = 1, SIZE(pts, 2)
-               r = MATMUL(dh, REAL(pts(:, ip), dp))
-               d = r - rc
+            DO ip = 1, SIZE(xyz, 2)
+               d = xyz(:, ip) - rc
                r2 = SUM(d*d)
                IF (r2 > orb%radius(iat)**2) CYCLE
                DO iset = 1, nset

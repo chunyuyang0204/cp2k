@@ -37,6 +37,9 @@ MODULE lrlosc_types
                                  lrlosc_head_gb = 1
    INTEGER, PARAMETER, PUBLIC :: lrlosc_metric_shortrange = 1, &
                                  lrlosc_metric_overlap = 2
+   INTEGER, PARAMETER, PUBLIC :: lrlosc_xc_grid_auto = 0, &
+                                 lrlosc_xc_grid_pw = 1, &
+                                 lrlosc_xc_grid_atomic = 2
 
    ! **************************************************************************************************
    !> \brief Input parameters
@@ -60,13 +63,16 @@ MODULE lrlosc_types
       INTEGER                                     :: coulomb_head = lrlosc_head_gb
       REAL(KIND=dp), DIMENSION(3, 3)              :: dielectric = 0.0_dp
       INTEGER                                     :: ri_metric = lrlosc_metric_shortrange
-      REAL(KIND=dp)                               :: ri_omega = 0.5_dp
+      REAL(KIND=dp)                               :: ri_omega = 0.2_dp
       REAL(KIND=dp)                               :: eps_ri_metric = 1.0E-10_dp
       REAL(KIND=dp)                               :: eps_coulomb = 1.0E-10_dp
       REAL(KIND=dp)                               :: eps_integral = 1.0E-12_dp
       ! memory per rank for the three-centre projections [MB] and the number of q groups (0 = auto)
       REAL(KIND=dp)                               :: max_memory = 2000.0_dp
       INTEGER                                     :: num_q_groups = 0
+      ! quadrature of the XC curvature
+      INTEGER                                     :: xc_grid = lrlosc_xc_grid_auto
+      INTEGER                                     :: xc_nrad = 150, xc_nang = 590
       CHARACTER(LEN=default_path_length)          :: kappa_file_write = ""
       CHARACTER(LEN=default_path_length)          :: kappa_file_read = ""
    END TYPE lrlosc_control_type

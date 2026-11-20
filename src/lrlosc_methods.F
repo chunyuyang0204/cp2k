@@ -14,11 +14,13 @@
 ! **************************************************************************************************
 MODULE lrlosc_methods
 
+   USE cp_control_types,                ONLY: dft_control_type
    USE cp_files,                        ONLY: close_file,&
                                               open_file
    USE cp_log_handling,                 ONLY: cp_get_default_logger,&
                                               cp_logger_get_default_io_unit,&
                                               cp_logger_type
+   USE input_constants,                 ONLY: do_method_gpw
    USE input_section_types,             ONLY: section_vals_type,&
                                               section_vals_val_get
    USE kinds,                           ONLY: default_path_length,&
@@ -45,7 +47,7 @@ MODULE lrlosc_methods
    USE lrlosc_types,                    ONLY: &
         lrlosc_control_type, lrlosc_guess_identity, lrlosc_head_gb, lrlosc_kappa_release, &
         lrlosc_kappa_type, lrlosc_kp_release, lrlosc_kp_type, lrlosc_lo_release, lrlosc_lo_type, &
-        lrlosc_metric_overlap
+        lrlosc_metric_overlap, lrlosc_xc_grid_atomic, lrlosc_xc_grid_auto, lrlosc_xc_grid_pw
    USE lrlosc_xc,                       ONLY: lrlosc_xc_curvature
    USE integral_library_types,          ONLY: coulomb_operator_type
    USE message_passing,                 ONLY: mp_para_env_release,&
@@ -93,6 +95,7 @@ CONTAINS
       TYPE(lrlosc_kp_type)                               :: kp
       TYPE(lrlosc_lo_type)                               :: lo
       TYPE(mp_para_env_type), POINTER                    :: para_env, para_env_grp
+      TYPE(dft_control_type), POINTER                    :: dft_control
 
       CALL timeset(routineN, handle)
       NULLIFY (para_env_grp)
@@ -106,6 +109,16 @@ CONTAINS
          WRITE (unit_nr, '(T2,A)') REPEAT("=", 79)
       END IF
       CALL read_control(section, ctrl)
+      CALL get_qs_env(qs_env, dft_control=dft_control)
+      IF (ctrl%xc_grid == lrlosc_xc_grid_auto) THEN
+         IF (dft_control%qs_control%method_id == do_method_gpw) THEN
+            ctrl%xc_grid = lrlosc_xc_grid_pw
+         ELSE
+            ctrl%xc_grid = lrlosc_xc_grid_atomic
+         END IF
+      END IF
+      IF (ctrl%xc_grid == lrlosc_xc_grid_pw .AND. dft_control%qs_control%method_id /= do_method_gpw) &
+         CALL cp_abort(__LOCATION__, "lrLOSC2: XC_GRID PW requires METHOD GPW; use XC_GRID ATOMIC")
 
       ! 1. parent data and basis checks
       CALL lrlosc_collect_kp_data(qs_env, kp, unit_nr)
@@ -169,7 +182,8 @@ CONTAINS
          CALL lrlosc_basis_release(ri)
          kappa%xc_q = z_zero
          ALLOCATE (xc_charges(lo%nlo))
-         IF (ctrl%include_xc) CALL lrlosc_xc_curvature(qs_env, kp, orb, lo%c_lo, kappa%xc_q, xc_charges)
+         IF (ctrl%include_xc) CALL lrlosc_xc_curvature(qs_env, kp, orb, lo%c_lo, ctrl, kappa%xc_q, &
+                                                       xc_charges, unit_nr)
          IF (unit_nr > 0 .AND. ctrl%include_xc) WRITE (unit_nr, '(T3,A,T56,ES25.6)') &
             "LRLOSC| max |grid LO charge - 1|", MAXVAL(ABS(xc_charges - 1.0_dp))
          DEALLOCATE (xc_charges)
@@ -358,6 +372,9 @@ CONTAINS
       CALL section_vals_val_get(section, "EPS_INTEGRAL", r_val=ctrl%eps_integral)
       CALL section_vals_val_get(section, "MAX_MEMORY", r_val=ctrl%max_memory)
       CALL section_vals_val_get(section, "NUM_Q_GROUPS", i_val=ctrl%num_q_groups)
+      CALL section_vals_val_get(section, "XC_GRID", i_val=ctrl%xc_grid)
+      CALL section_vals_val_get(section, "XC_RADIAL_POINTS", i_val=ctrl%xc_nrad)
+      CALL section_vals_val_get(section, "XC_ANGULAR_POINTS", i_val=ctrl%xc_nang)
       CALL section_vals_val_get(section, "DIELECTRIC", r_vals=diel)
       ctrl%dielectric = 0.0_dp
       IF (SIZE(diel) == 1) THEN

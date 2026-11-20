@@ -27,7 +27,10 @@ MODULE input_cp2k_lrlosc
                                               lrlosc_loc_joint,&
                                               lrlosc_loc_separate,&
                                               lrlosc_metric_overlap,&
-                                              lrlosc_metric_shortrange
+                                              lrlosc_metric_shortrange,&
+                                              lrlosc_xc_grid_atomic,&
+                                              lrlosc_xc_grid_auto,&
+                                              lrlosc_xc_grid_pw
    USE string_utilities,                ONLY: s2a
 #include "./base/base_uses.f90"
 
@@ -56,7 +59,7 @@ CONTAINS
                           "PM+energy orbitalets). Requires a closed-shell insulating k-point calculation on "// &
                           "a full Monkhorst-Pack mesh (FULL_GRID T, SYMMETRY F) with every MO (ADDED_MOS -1), "// &
                           "a MIN basis (IAO reference) and an RI_AUX basis for every kind.", &
-                          n_keywords=22, n_subsections=0, repeats=.FALSE.)
+                          n_keywords=25, n_subsections=0, repeats=.FALSE.)
       NULLIFY (keyword)
 
       CALL keyword_create(keyword, __LOCATION__, name="LOCALIZATION_MODE", &
@@ -185,7 +188,7 @@ CONTAINS
 
       CALL keyword_create(keyword, __LOCATION__, name="RI_OMEGA", &
                           description="Range separation omega of the erfc metric and Ewald split [1/Bohr].", &
-                          usage="RI_OMEGA 0.5", default_r_val=0.5_dp)
+                          usage="RI_OMEGA 0.2", default_r_val=0.2_dp)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
@@ -213,6 +216,30 @@ CONTAINS
                           description="Number of q groups distributing the three-centre projections "// &
                           "(0: automatic from MAX_MEMORY).", &
                           usage="NUM_Q_GROUPS 2", default_i_val=0)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="XC_GRID", &
+                          description="Quadrature of the XC curvature. AUTO selects PW for GPW and ATOMIC "// &
+                          "for GAPW (all-electron) references.", &
+                          usage="XC_GRID ATOMIC", default_i_val=lrlosc_xc_grid_auto, &
+                          enum_c_vals=s2a("AUTO", "PW", "ATOMIC"), &
+                          enum_i_vals=[lrlosc_xc_grid_auto, lrlosc_xc_grid_pw, lrlosc_xc_grid_atomic], &
+                          enum_desc=s2a("PW for GPW, ATOMIC otherwise", &
+                                        "CP2K plane-wave grid and SCF density (GPW only)", &
+                                        "Becke-partitioned radial x Lebedev atomic grids"))
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="XC_RADIAL_POINTS", &
+                          description="Radial points per atom of the ATOMIC XC grid.", &
+                          usage="XC_RADIAL_POINTS 150", default_i_val=150)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="XC_ANGULAR_POINTS", &
+                          description="Minimum number of Lebedev angular points of the ATOMIC XC grid.", &
+                          usage="XC_ANGULAR_POINTS 590", default_i_val=590)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 

@@ -57,31 +57,32 @@ CONTAINS
 !> \param kp ...
 !> \param ctrl ...
 !> \param c_lo (nao, nlo, nk)
-!> \param b3c (nao, nao, naux, nk, nk) = (P|op| phi*_k,mu phi_k',nu)
+!> \param b3c (nao, nao, naux, nk, iq) = (P|op| phi*_k,mu phi_k+q,nu) for q = q_list(iq)
+!> \param q_list q points owned by this rank's q group
 !> \param m_q RI metric (naux, naux, nq)
 !> \param v_q Coulomb (naux, naux, nq)
 !> \param bare ...
 !> \param coulomb ...
-!> \param unit_nr ...
-!> \param para_env q points are distributed over its ranks
+!> \param para_env all ranks
+!> \param para_env_grp ranks of the q group; they share the k points of every owned q
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_rpa_coulomb(kp, ctrl, c_lo, b3c, m_q, v_q, bare, coulomb, unit_nr, para_env)
+   SUBROUTINE lrlosc_rpa_coulomb(kp, ctrl, c_lo, b3c, q_list, m_q, v_q, bare, coulomb, para_env, para_env_grp)
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_control_type), INTENT(IN)              :: ctrl
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: c_lo
       COMPLEX(KIND=dp), DIMENSION(:, :, :, :, :), &
          INTENT(IN)                                      :: b3c
+      INTEGER, DIMENSION(:), INTENT(IN)                  :: q_list
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: m_q, v_q
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)  :: bare, coulomb
-      INTEGER, INTENT(IN)                                :: unit_nr
-      TYPE(mp_para_env_type), POINTER                    :: para_env
+      TYPE(mp_para_env_type), POINTER                    :: para_env, para_env_grp
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'lrlosc_rpa_coulomb'
 
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: d, eps, lt, minv, raw_d, sd, smat, t, &
                                                             vsq, x, y
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: raw_t
-      INTEGER                                            :: a, handle, i, ik, ikq, ip, iq, naux, &
+      INTEGER                                            :: a, handle, i, ik, ikq, ip, iq, iql, naux, &
                                                             nao, nd_m, nd_v, nk, nlo, nocc, nvir
       REAL(KIND=dp)                                      :: gap, wk
 
@@ -97,8 +98,8 @@ CONTAINS
                 sd(naux, nlo))
       bare = z_zero
       coulomb = z_zero
-      DO iq = 1, nk
-         IF (MODULO(iq - 1, para_env%num_pe) /= para_env%mepos) CYCLE
+      DO iql = 1, SIZE(q_list)
+         iq = q_list(iql)
          ! whitening transform T = V^1/2 M^-1
          minv(:, :) = m_q(:, :, iq)
          CALL herm_power(minv, -1.0_dp, ctrl%eps_ri_metric, nd_m)
@@ -108,21 +109,22 @@ CONTAINS
          d = z_zero
          smat = z_zero
          DO ik = 1, nk
+            IF (MODULO(ik - 1, para_env_grp%num_pe) /= para_env_grp%mepos) CYCLE
             ikq = kp%kpq(ik, iq)
             wk = kp%wkp(ik)
             ! raw projections of the LO pair densities and of the occupied-virtual transitions
 !$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(DYNAMIC) &
-!$OMP SHARED(naux, nao, b3c, c_lo, kp, ik, ikq, nlo, nocc, nvir, ctrl, raw_d, raw_t) &
+!$OMP SHARED(naux, nao, b3c, c_lo, kp, ik, ikq, iql, nlo, nocc, nvir, ctrl, raw_d, raw_t) &
 !$OMP PRIVATE(ip, i, x, y)
             DO ip = 1, naux
                IF (.NOT. ALLOCATED(x)) ALLOCATE (x(nao, MAX(nlo, nvir)), y(MAX(nlo, nocc), MAX(nlo, nvir)))
-               CALL zmm('N', 'N', b3c(:, :, ip, ik, ikq), c_lo(:, :, ikq), x(:, 1:nlo))
+               CALL zmm('N', 'N', b3c(:, :, ip, ik, iql), c_lo(:, :, ikq), x(:, 1:nlo))
                CALL zmm('C', 'N', c_lo(:, :, ik), x(:, 1:nlo), y(1:nlo, 1:nlo))
                DO i = 1, nlo
                   raw_d(ip, i) = y(i, i)
                END DO
                IF (ctrl%screening) THEN
-                  CALL zmm('N', 'N', b3c(:, :, ip, ik, ikq), kp%c(:, nocc + 1:kp%nmo, ikq), x(:, 1:nvir))
+                  CALL zmm('N', 'N', b3c(:, :, ip, ik, iql), kp%c(:, nocc + 1:kp%nmo, ikq), x(:, 1:nvir))
                   CALL zmm('C', 'N', kp%c(:, 1:nocc, ik), x(:, 1:nvir), y(1:nocc, 1:nvir))
                   raw_t(ip, :, :) = y(1:nocc, 1:nvir)
                END IF
@@ -142,6 +144,9 @@ CONTAINS
                CALL zmm('N', 'C', lt, lt, smat, beta=z_one)
             END IF
          END DO
+         ! k points of this q are shared by the group
+         CALL para_env_grp%sum(d)
+         IF (ctrl%screening) CALL para_env_grp%sum(smat)
          CALL zmm('C', 'N', d, d, bare(:, :, iq))
          IF (ctrl%screening) THEN
             eps(:, :) = 0.5_dp*(smat + CONJG(TRANSPOSE(smat))) + identity(naux)
@@ -153,6 +158,11 @@ CONTAINS
          END IF
          bare(:, :, iq) = 0.5_dp*(bare(:, :, iq) + CONJG(TRANSPOSE(bare(:, :, iq))))
          coulomb(:, :, iq) = 0.5_dp*(coulomb(:, :, iq) + CONJG(TRANSPOSE(coulomb(:, :, iq))))
+         ! every member of the group holds the result: only the group root contributes below
+         IF (para_env_grp%mepos /= 0) THEN
+            bare(:, :, iq) = z_zero
+            coulomb(:, :, iq) = z_zero
+         END IF
       END DO
       CALL para_env%sum(bare)
       CALL para_env%sum(coulomb)

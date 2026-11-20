@@ -47,7 +47,8 @@ MODULE lrlosc_methods
         lrlosc_metric_overlap
    USE lrlosc_xc,                       ONLY: lrlosc_xc_curvature
    USE integral_library_types,          ONLY: coulomb_operator_type
-   USE message_passing,                 ONLY: mp_para_env_type
+   USE message_passing,                 ONLY: mp_para_env_release,&
+                                              mp_para_env_type
    USE physcon,                         ONLY: evolt
    USE qs_environment_types,            ONLY: get_qs_env,&
                                               qs_environment_type
@@ -76,6 +77,7 @@ CONTAINS
 
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: iao, m_q, smin, som, sorb, v_q
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :, :) :: b3c
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: q_list, qneg
       INTEGER                                            :: handle, i, iat, ik, n, nocc, unit_nr
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: iao_atom
       REAL(KIND=dp)                                      :: cbm, energy, gap_new, gap_old, op_range, &
@@ -89,9 +91,10 @@ CONTAINS
       TYPE(lrlosc_kappa_type)                            :: kappa
       TYPE(lrlosc_kp_type)                               :: kp
       TYPE(lrlosc_lo_type)                               :: lo
-      TYPE(mp_para_env_type), POINTER                    :: para_env
+      TYPE(mp_para_env_type), POINTER                    :: para_env, para_env_grp
 
       CALL timeset(routineN, handle)
+      NULLIFY (para_env_grp)
       logger => cp_get_default_logger()
       unit_nr = cp_logger_get_default_io_unit(logger)
       CALL get_qs_env(qs_env, para_env=para_env)
@@ -149,15 +152,19 @@ CONTAINS
          ALLOCATE (m_q(ri%nbf, ri%nbf, kp%nk), v_q(ri%nbf, ri%nbf, kp%nk))
          CALL lrlosc_coulomb_q(qs_env, kp, ri, ctrl%ri_metric == lrlosc_metric_overlap, ctrl%ri_omega, &
                                ctrl%eps_integral, m_q, v_q)
-         ALLOCATE (b3c(kp%nao, kp%nao, ri%nbf, kp%nk, kp%nk))
+         ! pair projections B(k, k+q) only for the q points of this rank's q group
+         CALL setup_q_groups(kp, ctrl, 16.0_dp*REAL(kp%nao, dp)**2*REAL(ri%nbf, dp)*REAL(kp%nk, dp), &
+                             para_env, q_list, qneg, para_env_grp, unit_nr)
+         ALLOCATE (b3c(kp%nao, kp%nao, ri%nbf, kp%nk, MAX(SIZE(q_list), 1)))
          CALL lrlosc_metric_operator(ctrl%ri_metric == lrlosc_metric_overlap, ctrl%ri_omega, &
                                      ctrl%eps_integral, op, op_range)
-         CALL lrlosc_build_3c(qs_env, kp, ri, orb, op, op_range, b3c)
+         CALL lrlosc_build_3c(qs_env, kp, ri, orb, op, op_range, q_list, qneg, para_env_grp, b3c)
          ALLOCATE (kappa%bare_q(lo%nlo, lo%nlo, kp%nk), kappa%coulomb_q(lo%nlo, lo%nlo, kp%nk), &
                    kappa%xc_q(lo%nlo, lo%nlo, kp%nk))
-         CALL lrlosc_rpa_coulomb(kp, ctrl, lo%c_lo, b3c, m_q, v_q, kappa%bare_q, kappa%coulomb_q, unit_nr, &
-                                 para_env)
-         DEALLOCATE (b3c, m_q, v_q)
+         CALL lrlosc_rpa_coulomb(kp, ctrl, lo%c_lo, b3c, q_list, m_q, v_q, kappa%bare_q, kappa%coulomb_q, &
+                                 para_env, para_env_grp)
+         DEALLOCATE (b3c, m_q, v_q, q_list, qneg)
+         CALL mp_para_env_release(para_env_grp)
          CALL lrlosc_basis_release(ri)
          kappa%xc_q = z_zero
          ALLOCATE (xc_charges(lo%nlo))
@@ -212,6 +219,106 @@ CONTAINS
    END SUBROUTINE lrlosc_post_scf
 
 ! **************************************************************************************************
+!> \brief Distribute the q points over groups of ranks. Every group owns whole {q, -q} classes, so
+!>        that the mu <-> nu completion of B(k,k+q) and B(k+q,k) stays inside the group. The number
+!>        of groups is the smallest one whose largest share of B fits into MAX_MEMORY (or the input).
+!> \param kp ...
+!> \param ctrl ...
+!> \param bytes_per_q memory of B(k, k+q) for all k
+!> \param para_env ...
+!> \param q_list q points of this rank's group
+!> \param qneg index of -q for every q
+!> \param para_env_grp communicator of the group (allocated)
+!> \param unit_nr ...
+! **************************************************************************************************
+   SUBROUTINE setup_q_groups(kp, ctrl, bytes_per_q, para_env, q_list, qneg, para_env_grp, unit_nr)
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
+      TYPE(lrlosc_control_type), INTENT(IN)              :: ctrl
+      REAL(KIND=dp), INTENT(IN)                          :: bytes_per_q
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: q_list, qneg
+      TYPE(mp_para_env_type), POINTER                    :: para_env_grp
+      INTEGER, INTENT(IN)                                :: unit_nr
+
+      INTEGER                                            :: best, bestload, color, g, ic, iq, n, &
+                                                            nclass, ngroup, nmax, nq
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: class_of, csize, gload, owner
+
+      nq = kp%nk
+      ALLOCATE (qneg(nq), class_of(nq), csize(nq), owner(nq))
+      DO iq = 1, nq
+         qneg(iq) = lrlosc_mesh_index(kp%xq, -kp%xq(:, iq))
+         IF (qneg(iq) < 1) CPABORT("lrLOSC2: the q mesh is not closed under inversion")
+      END DO
+      nclass = 0
+      class_of = 0
+      DO iq = 1, nq
+         IF (class_of(iq) > 0) CYCLE
+         nclass = nclass + 1
+         class_of(iq) = nclass
+         class_of(qneg(iq)) = nclass
+         csize(nclass) = MERGE(1, 2, qneg(iq) == iq)
+      END DO
+      nmax = MIN(para_env%num_pe, nclass)
+      IF (ctrl%num_q_groups > 0) THEN
+         ngroup = MIN(ctrl%num_q_groups, nmax)
+         CALL assign_classes(ngroup)
+      ELSE
+         ! the smallest number of groups that fits; otherwise the smallest one reaching the
+         ! minimal share (more groups only repeat the integrals without saving memory)
+         best = 1
+         bestload = HUGE(1)
+         DO ngroup = 1, nmax
+            CALL assign_classes(ngroup)
+            IF (MAXVAL(gload) < bestload) THEN
+               bestload = MAXVAL(gload)
+               best = ngroup
+            END IF
+            IF (REAL(MAXVAL(gload), dp)*bytes_per_q <= ctrl%max_memory*1.0E6_dp) EXIT
+         END DO
+         ngroup = MIN(ngroup, best)
+         CALL assign_classes(ngroup)
+      END IF
+      IF (REAL(MAXVAL(gload), dp)*bytes_per_q > ctrl%max_memory*1.0E6_dp) &
+         CPWARN("lrLOSC2: B exceeds MAX_MEMORY; using the grouping with the smallest share")
+      ! contiguous blocks of ranks form the groups
+      color = (para_env%mepos*ngroup)/para_env%num_pe
+      n = COUNT(owner(class_of(:)) == color)
+      ALLOCATE (q_list(n))
+      n = 0
+      DO iq = 1, nq
+         IF (owner(class_of(iq)) == color) THEN
+            n = n + 1
+            q_list(n) = iq
+         END IF
+      END DO
+      ALLOCATE (para_env_grp)
+      CALL para_env_grp%from_split(para_env, color)
+      IF (unit_nr > 0) THEN
+         WRITE (unit_nr, '(T3,A,T60,I7)') "LRLOSC| q groups for the three-centre projections", ngroup
+         WRITE (unit_nr, '(T3,A,T56,F25.3)') "LRLOSC| memory of B per rank [MB]", &
+            REAL(MAXVAL(gload), dp)*bytes_per_q/1.0E6_dp
+      END IF
+      DEALLOCATE (class_of, csize, owner, gload)
+   CONTAINS
+      SUBROUTINE assign_classes(ng)
+         INTEGER, INTENT(IN)                             :: ng
+
+         IF (ALLOCATED(gload)) DEALLOCATE (gload)
+         ALLOCATE (gload(0:ng - 1))
+         gload = 0
+         ! classes of size two first, each to the least loaded group
+         DO g = 2, 1, -1
+            DO ic = 1, nclass
+               IF (csize(ic) /= g) CYCLE
+               owner(ic) = MINLOC(gload, 1) - 1
+               gload(owner(ic)) = gload(owner(ic)) + csize(ic)
+            END DO
+         END DO
+      END SUBROUTINE assign_classes
+   END SUBROUTINE setup_q_groups
+
+! **************************************************************************************************
 !> \brief ...
 !> \param section ...
 !> \param ctrl ...
@@ -248,6 +355,8 @@ CONTAINS
       CALL section_vals_val_get(section, "RI_OMEGA", r_val=ctrl%ri_omega)
       CALL section_vals_val_get(section, "EPS_RI_METRIC", r_val=ctrl%eps_ri_metric)
       CALL section_vals_val_get(section, "EPS_INTEGRAL", r_val=ctrl%eps_integral)
+      CALL section_vals_val_get(section, "MAX_MEMORY", r_val=ctrl%max_memory)
+      CALL section_vals_val_get(section, "NUM_Q_GROUPS", i_val=ctrl%num_q_groups)
       CALL section_vals_val_get(section, "DIELECTRIC", r_vals=diel)
       ctrl%dielectric = 0.0_dp
       IF (SIZE(diel) == 1) THEN

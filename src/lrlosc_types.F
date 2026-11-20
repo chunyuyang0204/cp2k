@@ -64,6 +64,9 @@ MODULE lrlosc_types
       REAL(KIND=dp)                               :: eps_ri_metric = 1.0E-10_dp
       REAL(KIND=dp)                               :: eps_coulomb = 1.0E-10_dp
       REAL(KIND=dp)                               :: eps_integral = 1.0E-12_dp
+      ! memory per rank for the three-centre projections [MB] and the number of q groups (0 = auto)
+      REAL(KIND=dp)                               :: max_memory = 2000.0_dp
+      INTEGER                                     :: num_q_groups = 0
       CHARACTER(LEN=default_path_length)          :: kappa_file_write = ""
       CHARACTER(LEN=default_path_length)          :: kappa_file_read = ""
    END TYPE lrlosc_control_type

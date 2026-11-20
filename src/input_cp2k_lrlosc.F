@@ -56,7 +56,7 @@ CONTAINS
                           "PM+energy orbitalets). Requires a closed-shell insulating k-point calculation on "// &
                           "a full Monkhorst-Pack mesh (FULL_GRID T, SYMMETRY F) with every MO (ADDED_MOS -1), "// &
                           "a MIN basis (IAO reference) and an RI_AUX basis for every kind.", &
-                          n_keywords=20, n_subsections=0, repeats=.FALSE.)
+                          n_keywords=22, n_subsections=0, repeats=.FALSE.)
       NULLIFY (keyword)
 
       CALL keyword_create(keyword, __LOCATION__, name="LOCALIZATION_MODE", &
@@ -198,6 +198,21 @@ CONTAINS
       CALL keyword_create(keyword, __LOCATION__, name="EPS_INTEGRAL", &
                           description="Accuracy defining the range of the erfc operator.", &
                           usage="EPS_INTEGRAL 1.0E-12", default_r_val=1.0E-12_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="MAX_MEMORY", &
+                          description="Memory per MPI rank for the three-centre pair projections [MB]. "// &
+                          "With NUM_Q_GROUPS 0, the ranks are split into the smallest number of q groups "// &
+                          "that fits; every group recomputes the three-centre integrals for its q points.", &
+                          usage="MAX_MEMORY 2000", default_r_val=2000.0_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="NUM_Q_GROUPS", &
+                          description="Number of q groups distributing the three-centre projections "// &
+                          "(0: automatic from MAX_MEMORY).", &
+                          usage="NUM_Q_GROUPS 2", default_i_val=0)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 

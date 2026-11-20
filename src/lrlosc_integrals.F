@@ -416,21 +416,26 @@ CONTAINS
    END SUBROUTINE lrlosc_lattice_2c
 
 ! **************************************************************************************************
-!> \brief Three-centre projections B(mu, nu, P, k, k') = (P,0|op| phi*_k,mu phi_k',nu) per cell
+!> \brief Three-centre projections B(mu, nu, P, k, iq) = (P,0|op| phi*_k,mu phi_k+q,nu) per cell for
+!>        the q points q_list of one q group; the integrals are distributed over the group
 !> \param qs_env ...
 !> \param kp ...
 !> \param ri ...
 !> \param orb ...
 !> \param op ...
 !> \param op_range ...
-!> \param b (nao, nao, naux, nk, nk), replicated on exit
+!> \param q_list q points of the group (closed under q -> -q)
+!> \param qneg index of -q
+!> \param para_env communicator of the q group
+!> \param b (nao, nao, naux, nk, SIZE(q_list)), replicated in the group on exit
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_build_3c(qs_env, kp, ri, orb, op, op_range, b)
+   SUBROUTINE lrlosc_build_3c(qs_env, kp, ri, orb, op, op_range, q_list, qneg, para_env, b)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_basis_type), INTENT(IN)                :: ri, orb
       TYPE(coulomb_operator_type), INTENT(IN)            :: op
       REAL(KIND=dp), INTENT(IN)                          :: op_range
+      INTEGER, DIMENSION(:), INTENT(IN)                  :: q_list, qneg
       COMPLEX(KIND=dp), DIMENSION(:, :, :, :, :), &
          INTENT(OUT)                                     :: b
 
@@ -448,6 +453,8 @@ CONTAINS
       REAL(KIND=dp)                                      :: rmax
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: block
       REAL(KIND=dp), DIMENSION(3)                        :: rj, rk, rP
+      INTEGER                                            :: iql, iqlb, nql
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: qloc
       INTEGER                                            :: nall
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: order
       INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: uall
@@ -456,10 +463,16 @@ CONTAINS
       TYPE(mp_para_env_type), POINTER                    :: para_env
 
       CALL timeset(routineN, handle)
-      CALL get_qs_env(qs_env, para_env=para_env)
+      MARK_USED(qs_env)
       natom = kp%natom
       nk = kp%nk
       nao = orb%nbf
+      nql = SIZE(q_list)
+      ALLOCATE (qloc(nk))
+      qloc = 0
+      DO iql = 1, nql
+         qloc(q_list(iql)) = iql
+      END DO
       rmax = MAXVAL(ri%radius) + MAXVAL(orb%radius) + op_range + &
              2.0_dp*MAXVAL([(NORM2(kp%ratom(:, i)), i=1, natom)])
       CALL lattice_cells(kp%hmat, rmax, cells)
@@ -530,8 +543,8 @@ CONTAINS
       ! For one unit, first sum the k' phases over the nu images, then apply the k phase once:
       ! B(k,k') += exp(-2 pi i k.Rj) sum_Rk exp(2 pi i k'.Rk) (P,0|op|mu,Rj nu,Rk)
 !$OMP PARALLEL DEFAULT(NONE) &
-!$OMP SHARED(nunit, units, cells, kp, ri, orb, op, op_range, b, nk, nao, natom, ncell) &
-!$OMP PRIVATE(iu, iP, jmu, jcell, knu, kcell, ik, jk, m0, mu_n, nu0, nu_n, P0, P_n, gj, gk, &
+!$OMP SHARED(nunit, units, cells, kp, ri, orb, op, op_range, b, nk, nao, natom, ncell, nql, q_list) &
+!$OMP PRIVATE(iu, iP, jmu, jcell, knu, kcell, ik, jk, iql, m0, mu_n, nu0, nu_n, P0, P_n, gj, gk, &
 !$OMP         rP, rj, rk, phj, phk, cbuf, block) &
 !$OMP REDUCTION(+:ntriple)
       BLOCK
@@ -581,10 +594,12 @@ CONTAINS
             phj(ik) = EXP(CMPLX(0.0_dp, -twopi*DOT_PRODUCT(kp%xkp(:, ik), REAL(cells(:, jcell), dp)), KIND=dp))
          END DO
 !$OMP CRITICAL(lrlosc_3c_add)
-         DO jk = 1, nk
+         ! only the pairs (k, k+q) of the owned q points
+         DO iql = 1, nql
             DO ik = 1, nk
-               b(m0:m0 + mu_n - 1, :, P0:P0 + P_n - 1, ik, jk) = &
-                  b(m0:m0 + mu_n - 1, :, P0:P0 + P_n - 1, ik, jk) + phj(ik)*cbuf(:, :, :, jk)
+               jk = kp%kpq(ik, q_list(iql))
+               b(m0:m0 + mu_n - 1, :, P0:P0 + P_n - 1, ik, iql) = &
+                  b(m0:m0 + mu_n - 1, :, P0:P0 + P_n - 1, ik, iql) + phj(ik)*cbuf(:, :, :, jk)
             END DO
          END DO
 !$OMP END CRITICAL(lrlosc_3c_add)
@@ -597,24 +612,30 @@ CONTAINS
 !$OMP END PARALLEL
 
       CALL para_env%sum(ntriple)
-      DO jk = 1, nk
+      DO iql = 1, nql
          DO ik = 1, nk
-            CALL para_env%sum(b(:, :, :, ik, jk))
+            CALL para_env%sum(b(:, :, :, ik, iql))
          END DO
       END DO
-      ! complete the mu <-> nu half: B(nu,mu,P,k,k') += conj(B_half(mu,nu,P,k',k))
+      ! complete the mu <-> nu half: B(nu,mu,P,k,k') += conj(B_half(mu,nu,P,k',k)); the pair
+      ! (k', k) = (k+q, k) belongs to -q, which is owned by the same group
       ALLOCATE (t1(nao, nao), t2(nao, nao))
-      DO jk = 1, nk
-         DO ik = 1, jk
+      DO iql = 1, nql
+         iqlb = qloc(qneg(q_list(iql)))
+         CPASSERT(iqlb > 0)
+         IF (q_list(iql) > qneg(q_list(iql))) CYCLE
+         DO ik = 1, nk
+            jk = kp%kpq(ik, q_list(iql))
+            IF (iqlb == iql .AND. jk < ik) CYCLE
             DO i = 1, SIZE(b, 3)
-               t1(:, :) = b(:, :, i, ik, jk)
-               t2(:, :) = b(:, :, i, jk, ik)
-               b(:, :, i, ik, jk) = t1 + CONJG(TRANSPOSE(t2))
-               IF (ik /= jk) b(:, :, i, jk, ik) = t2 + CONJG(TRANSPOSE(t1))
+               t1(:, :) = b(:, :, i, ik, iql)
+               t2(:, :) = b(:, :, i, jk, iqlb)
+               b(:, :, i, ik, iql) = t1 + CONJG(TRANSPOSE(t2))
+               IF (.NOT. (iqlb == iql .AND. jk == ik)) b(:, :, i, jk, iqlb) = t2 + CONJG(TRANSPOSE(t1))
             END DO
          END DO
       END DO
-      DEALLOCATE (t1, t2)
+      DEALLOCATE (t1, t2, qloc)
       IF (para_env%is_source()) WRITE (*, '(T3,A,T56,I25)') "LRLOSC| three-centre atom/cell triples", ntriple
       DEALLOCATE (cells, units)
       CALL timestop(handle)

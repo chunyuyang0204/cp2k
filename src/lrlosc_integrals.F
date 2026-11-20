@@ -197,43 +197,51 @@ CONTAINS
       REAL(KIND=dp)                                      :: dab
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: sab, tmp
       REAL(KIND=dp), DIMENSION(:), POINTER               :: set_radius_a, set_radius_b
-      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: rpgfa, rpgfb, sphi_a, sphi_b, zeta, zetb
+      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: rpgfa, rpgfb, scon_a, scon_b, sphi_a, &
+                                                            sphi_b, zeta, zetb
       TYPE(gto_basis_set_type), POINTER                  :: ba, bb
 
       ba => basa%kinds(basa%kind_of(iat))%gto_basis_set
       bb => basb%kinds(basb%kind_of(jat))%gto_basis_set
       CALL get_gto_basis_set(ba, lmax=la_max, lmin=la_min, npgf=npgfa, nset=nseta, nsgf_set=nsgfa, &
-                             first_sgf=first_sgfa, sphi=sphi_a, zet=zeta, pgf_radius=rpgfa, &
+                             first_sgf=first_sgfa, sphi=sphi_a, scon=scon_a, zet=zeta, pgf_radius=rpgfa, &
                              set_radius=set_radius_a)
       CALL get_gto_basis_set(bb, lmax=lb_max, lmin=lb_min, npgf=npgfb, nset=nsetb, nsgf_set=nsgfb, &
-                             first_sgf=first_sgfb, sphi=sphi_b, zet=zetb, pgf_radius=rpgfb, &
+                             first_sgf=first_sgfb, sphi=sphi_b, scon=scon_b, zet=zetb, pgf_radius=rpgfb, &
                              set_radius=set_radius_b)
       dab = NORM2(rab)
       block = 0.0_dp
       DO iset = 1, nseta
-         ncoa = npgfa(iset)*ncoset(la_max(iset))
          sgfa = first_sgfa(1, iset)
          DO jset = 1, nsetb
+            sgfb = first_sgfb(1, jset)
             IF (op_kind == lrlosc_op_overlap) THEN
                IF (set_radius_a(iset) + set_radius_b(jset) < dab) CYCLE
-            END IF
-            ncob = npgfb(jset)*ncoset(lb_max(jset))
-            sgfb = first_sgfb(1, jset)
-            ALLOCATE (sab(ncoa, ncob), tmp(nsgfa(iset), ncob))
-            sab = 0.0_dp
-            IF (op_kind == lrlosc_op_overlap) THEN
+               ! overlap_ab uses the compact layout (no l < lmin rows) contracted with scon
+               ncoa = npgfa(iset)*(ncoset(la_max(iset)) - ncoset(la_min(iset) - 1))
+               ncob = npgfb(jset)*(ncoset(lb_max(jset)) - ncoset(lb_min(jset) - 1))
+               ALLOCATE (sab(ncoa, ncob), tmp(nsgfa(iset), ncob))
+               sab = 0.0_dp
                CALL overlap_ab(la_max(iset), la_min(iset), npgfa(iset), rpgfa(:, iset), zeta(:, iset), &
                                lb_max(jset), lb_min(jset), npgfb(jset), rpgfb(:, jset), zetb(:, jset), &
                                rab, sab=sab)
+               tmp = MATMUL(TRANSPOSE(scon_a(1:ncoa, sgfa:sgfa + nsgfa(iset) - 1)), sab)
+               block(sgfa:sgfa + nsgfa(iset) - 1, sgfb:sgfb + nsgfb(jset) - 1) = &
+                  MATMUL(tmp, scon_b(1:ncob, sgfb:sgfb + nsgfb(jset) - 1))
             ELSE
+               ! libint Coulomb integrals use the full layout contracted with sphi
+               ncoa = npgfa(iset)*ncoset(la_max(iset))
+               ncob = npgfb(jset)*ncoset(lb_max(jset))
+               ALLOCATE (sab(ncoa, ncob), tmp(nsgfa(iset), ncob))
+               sab = 0.0_dp
                CALL compute_coulomb_2c(context, la_min(iset), la_max(iset), lb_min(jset), lb_max(jset), &
                                        npgfa(iset), npgfb(jset), zeta(:, iset), zetb(:, jset), &
                                        rpgfa(:, iset), rpgfb(:, jset), [0.0_dp, 0.0_dp, 0.0_dp], rab, &
                                        sab, op, dab)
+               tmp = MATMUL(TRANSPOSE(sphi_a(1:ncoa, sgfa:sgfa + nsgfa(iset) - 1)), sab)
+               block(sgfa:sgfa + nsgfa(iset) - 1, sgfb:sgfb + nsgfb(jset) - 1) = &
+                  MATMUL(tmp, sphi_b(1:ncob, sgfb:sgfb + nsgfb(jset) - 1))
             END IF
-            tmp = MATMUL(TRANSPOSE(sphi_a(1:ncoa, sgfa:sgfa + nsgfa(iset) - 1)), sab)
-            block(sgfa:sgfa + nsgfa(iset) - 1, sgfb:sgfb + nsgfb(jset) - 1) = &
-               MATMUL(tmp, sphi_b(1:ncob, sgfb:sgfb + nsgfb(jset) - 1))
             DEALLOCATE (sab, tmp)
          END DO
       END DO

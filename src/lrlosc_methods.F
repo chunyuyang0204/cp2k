@@ -169,7 +169,7 @@ CONTAINS
             WRITE (unit_nr, '(T3,A)') &
                "LRLOSC| kappa_ii [eV]: bare(q-avg) coulomb(q-avg) xc(q-avg) total(R=0)"
             DO i = 1, lo%nlo
-               WRITE (unit_nr, '(T3,A,I5,4F14.6)') "LRLOSC|", i, &
+               WRITE (unit_nr, '(T3,A,I5,4ES14.5)') "LRLOSC|", i, &
                   evolt*REAL(SUM(kappa%bare_q(i, i, :))/REAL(kp%nk, dp), dp), &
                   evolt*REAL(SUM(kappa%coulomb_q(i, i, :))/REAL(kp%nk, dp), dp), &
                   evolt*REAL(SUM(kappa%xc_q(i, i, :))/REAL(kp%nk, dp), dp), &

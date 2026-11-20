@@ -166,7 +166,8 @@ CONTAINS
          DO j = bo(1, 2), bo(2, 2)
             DO i = bo(1, 1), bo(2, 1)
                ip = ip + 1
-               pts(:, ip) = [i, j, k]
+               ! grid point r = dh (index - global lower bound), as everywhere in CP2K
+               pts(:, ip) = [i, j, k] - rho_r(1)%pw_grid%bounds(1, :)
                CALL kernel_at(i, j, k, fker(:, :, ip))
             END DO
          END DO
@@ -273,20 +274,22 @@ CONTAINS
          DO x = 1, 3
             na(x) = drhoa(x)%array(i, j, k)/ga
          END DO
-         r_ga = v(4) + v(5)
-         r_g = v(6) + v(7)
-         e_gaga = v(8)
-         e_gag = v(9)
-         e_gg = v(10)
+         ! xc_prep_2nd_deriv has divided every derivative by the norm of each gradient variable
+         ! (divide_by_norm_drho): undo it, except for the first derivatives, needed as e_g/g
+         r_ga = (v(4) + v(5))*ga
+         r_g = (v(6) + v(7))*gt
+         e_gaga = v(8)*ga*ga
+         e_gag = v(9)*ga*gt
+         e_gg = v(10)*gt*gt
          e_ga = v(11)
          e_g = v(12)
          DO x = 1, 3
             f(1, x + 1) = (r_ga + r_g)*na(x)
             f(x + 1, 1) = f(1, x + 1)
             DO y = 1, 3
-               f(x + 1, y + 1) = (e_gaga + 2.0_dp*e_gag + e_gg - e_ga/ga - e_g/gt)*na(x)*na(y)
+               f(x + 1, y + 1) = (e_gaga + 2.0_dp*e_gag + e_gg - e_ga - e_g)*na(x)*na(y)
             END DO
-            f(x + 1, x + 1) = f(x + 1, x + 1) + e_ga/ga + e_g/gt
+            f(x + 1, x + 1) = f(x + 1, x + 1) + e_ga + e_g
          END DO
       END SUBROUTINE kernel_at
 
@@ -357,7 +360,7 @@ CONTAINS
 
 ! **************************************************************************************************
 !> \brief Bloch AOs phi_k,mu(r) = sum_T exp(2 pi i k.T) chi_mu(r - R_mu - h T) and gradients at
-!>        grid points r = dh (i, j, k)
+!>        grid points r = dh (i, j, k), with indices relative to the global lower bound
 !> \param kp ...
 !> \param orb ...
 !> \param cells ...

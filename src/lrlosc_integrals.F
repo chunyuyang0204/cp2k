@@ -43,6 +43,7 @@ MODULE lrlosc_integrals
    USE lrlosc_types,                    ONLY: lrlosc_kp_type
    USE mathconstants,                   ONLY: twopi
    USE mathlib,                         ONLY: erfc_cutoff
+   USE util,                            ONLY: sort
    USE message_passing,                 ONLY: mp_para_env_type
    USE orbital_pointers,                ONLY: ncoset
    USE particle_types,                  ONLY: particle_type
@@ -334,13 +335,13 @@ CONTAINS
       CHARACTER(len=*), PARAMETER                        :: routineN = 'lrlosc_lattice_2c'
 
       COMPLEX(KIND=dp)                                   :: phase
-      INTEGER                                            :: a0, b0, handle, iat, icell, icount, ik, &
-                                                            jat, na, natom, nb, ncell
-      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: cells
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: xloc
+      INTEGER                                            :: a0, b0, handle, i, iat, icell, icount, &
+                                                            ik, iu, jat, na, natom, nb, ncell, nunit
+      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: cells, units
       REAL(KIND=dp)                                      :: rmax
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: block
       REAL(KIND=dp), DIMENSION(3)                        :: rab
-      TYPE(coulomb_integral_context_type)                :: context
       TYPE(mp_para_env_type), POINTER                    :: para_env
 
       CALL timeset(routineN, handle)
@@ -350,39 +351,67 @@ CONTAINS
              2.0_dp*MAXVAL([(NORM2(kp%ratom(:, iat)), iat=1, natom)])
       CALL lattice_cells(kp%hmat, rmax, cells)
       ncell = SIZE(cells, 2)
-      IF (op_kind == lrlosc_op_coulomb) THEN
-         CALL init_md_ftable(2*(basa%maxl + basb%maxl) + 8)
-         CALL coulomb_integral_init(context, max_am_2c=MAX(basa%maxl, basb%maxl), &
-                                    derivative_order=0, library=library_libint)
-      END IF
-      x = z_zero
-      icount = 0
-      DO iat = 1, natom
-         na = basa%nsgf(iat)
-         a0 = basa%first(iat)
-         DO jat = 1, natom
-            nb = basb%nsgf(jat)
-            b0 = basb%first(jat)
-            ALLOCATE (block(na, nb))
-            DO icell = 1, ncell
-               rab = kp%ratom(:, jat) + MATMUL(kp%hmat, REAL(cells(:, icell), dp)) - kp%ratom(:, iat)
-               IF (NORM2(rab) > basa%radius(iat) + basb%radius(jat) + op_range) CYCLE
-               icount = icount + 1
-               IF (MODULO(icount, para_env%num_pe) /= para_env%mepos) CYCLE
-               CALL contracted_2c(context, basa, basb, iat, jat, rab, op_kind, op, block)
-               DO ik = 1, SIZE(xk, 2)
-                  phase = EXP(CMPLX(0.0_dp, twopi*DOT_PRODUCT(xk(:, ik), REAL(cells(:, icell), dp)), &
-                                    KIND=dp))
-                  x(a0:a0 + na - 1, b0:b0 + nb - 1, ik) = x(a0:a0 + na - 1, b0:b0 + nb - 1, ik) + &
-                                                          phase*block
+      IF (op_kind == lrlosc_op_coulomb) CALL init_md_ftable(2*(basa%maxl + basb%maxl) + 8)
+
+      ! (a atom, b atom, b cell) units of this rank
+      DO i = 1, 2
+         nunit = 0
+         icount = 0
+         DO iat = 1, natom
+            DO jat = 1, natom
+               DO icell = 1, ncell
+                  rab = kp%ratom(:, jat) + MATMUL(kp%hmat, REAL(cells(:, icell), dp)) - kp%ratom(:, iat)
+                  IF (NORM2(rab) > basa%radius(iat) + basb%radius(jat) + op_range) CYCLE
+                  icount = icount + 1
+                  IF (MODULO(icount - 1, para_env%num_pe) /= para_env%mepos) CYCLE
+                  nunit = nunit + 1
+                  IF (i == 2) units(:, nunit) = [iat, jat, icell]
                END DO
             END DO
-            DEALLOCATE (block)
          END DO
+         IF (i == 1) ALLOCATE (units(3, MAX(nunit, 1)))
       END DO
-      CALL para_env%sum(x)
+
+      x = z_zero
+!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP SHARED(nunit, units, cells, kp, basa, basb, op_kind, op, xk, x) &
+!$OMP PRIVATE(iu, iat, jat, icell, na, nb, a0, b0, rab, ik, phase, block, xloc)
+      BLOCK
+         ! a BLOCK-local context is default-initialized in every thread
+         TYPE(coulomb_integral_context_type)             :: context
+      IF (op_kind == lrlosc_op_coulomb) &
+         CALL coulomb_integral_init(context, max_am_2c=MAX(basa%maxl, basb%maxl), &
+                                    derivative_order=0, library=library_libint)
+      ALLOCATE (xloc(SIZE(x, 1), SIZE(x, 2), SIZE(x, 3)))
+      xloc = z_zero
+!$OMP DO SCHEDULE(DYNAMIC)
+      DO iu = 1, nunit
+         iat = units(1, iu)
+         jat = units(2, iu)
+         icell = units(3, iu)
+         na = basa%nsgf(iat)
+         a0 = basa%first(iat)
+         nb = basb%nsgf(jat)
+         b0 = basb%first(jat)
+         rab = kp%ratom(:, jat) + MATMUL(kp%hmat, REAL(cells(:, icell), dp)) - kp%ratom(:, iat)
+         ALLOCATE (block(na, nb))
+         CALL contracted_2c(context, basa, basb, iat, jat, rab, op_kind, op, block)
+         DO ik = 1, SIZE(xk, 2)
+            phase = EXP(CMPLX(0.0_dp, twopi*DOT_PRODUCT(xk(:, ik), REAL(cells(:, icell), dp)), KIND=dp))
+            xloc(a0:a0 + na - 1, b0:b0 + nb - 1, ik) = xloc(a0:a0 + na - 1, b0:b0 + nb - 1, ik) + phase*block
+         END DO
+         DEALLOCATE (block)
+      END DO
+!$OMP END DO
+!$OMP CRITICAL(lrlosc_2c_add)
+      x = x + xloc
+!$OMP END CRITICAL(lrlosc_2c_add)
+      DEALLOCATE (xloc)
       IF (op_kind == lrlosc_op_coulomb) CALL coulomb_integral_cleanup(context)
-      DEALLOCATE (cells)
+      END BLOCK
+!$OMP END PARALLEL
+      CALL para_env%sum(x)
+      DEALLOCATE (cells, units)
       CALL timestop(handle)
    END SUBROUTINE lrlosc_lattice_2c
 
@@ -419,6 +448,11 @@ CONTAINS
       REAL(KIND=dp)                                      :: rmax
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: block
       REAL(KIND=dp), DIMENSION(3)                        :: rj, rk, rP
+      INTEGER                                            :: nall
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: order
+      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: uall
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: cost, load
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: rcell
       TYPE(mp_para_env_type), POINTER                    :: para_env
 
       CALL timeset(routineN, handle)
@@ -432,24 +466,64 @@ CONTAINS
       ncell = SIZE(cells, 2)
       CALL init_md_ftable(2*(ri%maxl + 2*orb%maxl) + 8)
 
-      ! work units (P atom, mu atom, mu cell) of this rank; P always sits in the home cell
+      ! all work units (P atom, mu atom, mu cell), P in the home cell, with a cost estimate:
+      ! the block sizes of the (nu, Rk) partners that pass the screening (and the mu <-> nu order)
+      ALLOCATE (rcell(3, natom, ncell))
+      DO jcell = 1, ncell
+         DO jmu = 1, natom
+            rcell(:, jmu, jcell) = kp%ratom(:, jmu) + MATMUL(kp%hmat, REAL(cells(:, jcell), dp))
+         END DO
+      END DO
       DO i = 1, 2
-         nunit = 0
-         icount = 0
+         nall = 0
          DO iP = 1, natom
             DO jmu = 1, natom
                DO jcell = 1, ncell
-                  rj = kp%ratom(:, jmu) + MATMUL(kp%hmat, REAL(cells(:, jcell), dp))
-                  IF (NORM2(rj - kp%ratom(:, iP)) > ri%radius(iP) + orb%radius(jmu) + op_range) CYCLE
-                  icount = icount + 1
-                  IF (MODULO(icount - 1, para_env%num_pe) /= para_env%mepos) CYCLE
-                  nunit = nunit + 1
-                  IF (i == 2) units(:, nunit) = [iP, jmu, jcell]
+                  IF (NORM2(rcell(:, jmu, jcell) - kp%ratom(:, iP)) > ri%radius(iP) + orb%radius(jmu) + op_range) &
+                     CYCLE
+                  nall = nall + 1
+                  IF (i == 2) uall(:, nall) = [iP, jmu, jcell]
                END DO
             END DO
          END DO
-         IF (i == 1) ALLOCATE (units(3, MAX(nunit, 1)))
+         IF (i == 1) ALLOCATE (uall(3, MAX(nall, 1)), cost(MAX(nall, 1)), order(MAX(nall, 1)))
       END DO
+!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(DYNAMIC) &
+!$OMP SHARED(nall, uall, cost, rcell, kp, ri, orb, op_range, natom, ncell) &
+!$OMP PRIVATE(iu, iP, jmu, jcell, gj, knu, kcell, rj, rk)
+      DO iu = 1, nall
+         iP = uall(1, iu)
+         jmu = uall(2, iu)
+         jcell = uall(3, iu)
+         rj = rcell(:, jmu, jcell)
+         gj = (jmu - 1)*ncell + jcell
+         cost(iu) = 0.0_dp
+         DO knu = 1, natom
+            DO kcell = 1, ncell
+               IF ((knu - 1)*ncell + kcell < gj) CYCLE
+               rk = rcell(:, knu, kcell)
+               IF (NORM2(rk - rj) > orb%radius(jmu) + orb%radius(knu)) CYCLE
+               IF (NORM2(rk - kp%ratom(:, iP)) > ri%radius(iP) + orb%radius(knu) + op_range) CYCLE
+               cost(iu) = cost(iu) + REAL(orb%nsgf(jmu)*orb%nsgf(knu)*ri%nsgf(iP), dp)
+            END DO
+         END DO
+      END DO
+!$OMP END PARALLEL DO
+      ! longest-processing-time assignment to the ranks (identical on every rank), units of this
+      ! rank kept in descending cost for the dynamic thread schedule
+      CALL sort(cost, nall, order)
+      ALLOCATE (load(0:para_env%num_pe - 1), units(3, MAX(nall, 1)))
+      load = 0.0_dp
+      nunit = 0
+      DO i = nall, 1, -1
+         icount = MINLOC(load, 1) - 1
+         load(icount) = load(icount) + cost(i)
+         IF (icount == para_env%mepos) THEN
+            nunit = nunit + 1
+            units(:, nunit) = uall(:, order(i))
+         END IF
+      END DO
+      DEALLOCATE (uall, cost, order, load, rcell)
 
       b = z_zero
       ntriple = 0

@@ -93,14 +93,14 @@ CONTAINS
       CHARACTER(len=*), PARAMETER :: routineN = 'lrlosc_xc_curvature'
 
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: frho, rq
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: ao, lo
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: ao, kxc_loc, lo
       INTEGER                                            :: handle, i, ib, ik, ikq, ip, iq, ix, iy, &
                                                             j, k, nao, nb, nk, nlo, npt, o
       INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: cells, pts
       INTEGER, DIMENSION(2, 3)                           :: bo
       LOGICAL                                            :: gga
       REAL(KIND=dp)                                      :: drho_cut, dvol, rmax
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: my_charges
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: chg_loc, my_charges
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: fker
       REAL(KIND=dp), DIMENSION(3, 3)                     :: dh
       REAL(KIND=dp), DIMENSION(:, :, :), POINTER         :: norm_drhoa
@@ -182,10 +182,18 @@ CONTAINS
       rmax = MAXVAL(orb%radius) + SQRT(SUM(kp%hmat**2)) + MAXVAL([(NORM2(kp%ratom(:, i)), i=1, kp%natom)])
       CALL lrlosc_cells_within(kp%hmat, rmax, cells)
 
-      ALLOCATE (ao(batch_size, nao, 4), lo(4*batch_size, nlo, nk), rq(4*batch_size, nlo), &
-                frho(4*batch_size, nlo), my_charges(nlo))
+      ALLOCATE (my_charges(nlo))
       my_charges = 0.0_dp
       kappa_xc = z_zero
+      ! grid batches are independent: every thread keeps its own buffers and partial sums
+!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP SHARED(npt, nk, nao, nlo, kp, orb, cells, dh, pts, gga, c_lo, dvol, fker, kappa_xc, my_charges) &
+!$OMP PRIVATE(ib, nb, ik, ix, iy, o, i, iq, ikq, ip, ao, lo, rq, frho, kxc_loc, chg_loc)
+      ALLOCATE (ao(batch_size, nao, 4), lo(4*batch_size, nlo, nk), rq(4*batch_size, nlo), &
+                frho(4*batch_size, nlo), kxc_loc(nlo, nlo, nk), chg_loc(nlo))
+      kxc_loc = z_zero
+      chg_loc = 0.0_dp
+!$OMP DO SCHEDULE(DYNAMIC)
       DO ib = 1, npt, batch_size
          nb = MIN(batch_size, npt - ib + 1)
          ! LO values and gradients at every k: lo((x-1)*batch + p, i, k)
@@ -198,7 +206,7 @@ CONTAINS
                CALL zmm('N', 'N', ao(1:nb, :, ix), c_lo(:, :, ik), lo(o + 1:o + nb, :, ik))
             END DO
             DO i = 1, nlo
-               my_charges(i) = my_charges(i) + dvol*SUM(ABS(lo(1:nb, i, ik))**2)/REAL(nk, dp)
+               chg_loc(i) = chg_loc(i) + dvol*SUM(ABS(lo(1:nb, i, ik))**2)/REAL(nk, dp)
             END DO
          END DO
          DO iq = 1, nk
@@ -227,9 +235,16 @@ CONTAINS
                   END DO
                END DO
             END DO
-            CALL zmm('C', 'N', rq, frho, kappa_xc(:, :, iq), alpha=CMPLX(dvol, 0.0_dp, KIND=dp), beta=z_one)
+            CALL zmm('C', 'N', rq, frho, kxc_loc(:, :, iq), alpha=CMPLX(dvol, 0.0_dp, KIND=dp), beta=z_one)
          END DO
       END DO
+!$OMP END DO
+!$OMP CRITICAL(lrlosc_xc_add)
+      kappa_xc = kappa_xc + kxc_loc
+      my_charges = my_charges + chg_loc
+!$OMP END CRITICAL(lrlosc_xc_add)
+      DEALLOCATE (ao, lo, rq, frho, kxc_loc, chg_loc)
+!$OMP END PARALLEL
       CALL para_env%sum(kappa_xc)
       CALL para_env%sum(my_charges)
       DO iq = 1, nk
@@ -237,7 +252,7 @@ CONTAINS
       END DO
       IF (PRESENT(charges)) charges(:) = my_charges
 
-      DEALLOCATE (ao, lo, rq, frho, pts, fker, cells, my_charges)
+      DEALLOCATE (pts, fker, cells, my_charges)
       CALL timestop(handle)
 
    CONTAINS
@@ -388,7 +403,7 @@ CONTAINS
       REAL(KIND=dp)                                      :: ex, r2
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: prim
       REAL(KIND=dp), DIMENSION(0:12, 3)                  :: pw
-      REAL(KIND=dp), DIMENSION(3)                        :: d, r
+      REAL(KIND=dp), DIMENSION(3)                        :: d, r, rc
       REAL(KIND=dp), DIMENSION(:), POINTER               :: set_radius
       REAL(KIND=dp), DIMENSION(:, :), POINTER            :: sphi, zet
       TYPE(gto_basis_set_type), POINTER                  :: basis
@@ -400,9 +415,10 @@ CONTAINS
                                 first_sgf=first_sgf, sphi=sphi, zet=zet, set_radius=set_radius)
          DO icell = 1, SIZE(cells, 2)
             phase = EXP(CMPLX(0.0_dp, twopi*DOT_PRODUCT(xk, REAL(cells(:, icell), dp)), KIND=dp))
+            rc = kp%ratom(:, iat) + MATMUL(kp%hmat, REAL(cells(:, icell), dp))
             DO ip = 1, SIZE(pts, 2)
                r = MATMUL(dh, REAL(pts(:, ip), dp))
-               d = r - kp%ratom(:, iat) - MATMUL(kp%hmat, REAL(cells(:, icell), dp))
+               d = r - rc
                r2 = SUM(d*d)
                IF (r2 > orb%radius(iat)**2) CYCLE
                DO iset = 1, nset

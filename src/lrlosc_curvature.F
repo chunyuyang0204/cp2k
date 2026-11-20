@@ -30,6 +30,7 @@ MODULE lrlosc_curvature
                                               z_one,&
                                               z_zero,&
                                               zmm
+   USE message_passing,                 ONLY: mp_para_env_type
    USE lrlosc_types,                    ONLY: lrlosc_control_type,&
                                               lrlosc_head_gb,&
                                               lrlosc_kappa_type,&
@@ -62,8 +63,9 @@ CONTAINS
 !> \param bare ...
 !> \param coulomb ...
 !> \param unit_nr ...
+!> \param para_env q points are distributed over its ranks
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_rpa_coulomb(kp, ctrl, c_lo, b3c, m_q, v_q, bare, coulomb, unit_nr)
+   SUBROUTINE lrlosc_rpa_coulomb(kp, ctrl, c_lo, b3c, m_q, v_q, bare, coulomb, unit_nr, para_env)
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_control_type), INTENT(IN)              :: ctrl
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: c_lo
@@ -72,6 +74,7 @@ CONTAINS
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: m_q, v_q
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)  :: bare, coulomb
       INTEGER, INTENT(IN)                                :: unit_nr
+      TYPE(mp_para_env_type), POINTER                    :: para_env
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'lrlosc_rpa_coulomb'
 
@@ -91,8 +94,11 @@ CONTAINS
       naux = SIZE(m_q, 1)
       ALLOCATE (minv(naux, naux), vsq(naux, naux), t(naux, naux), smat(naux, naux), eps(naux, naux), &
                 d(naux, nlo), raw_d(naux, nlo), raw_t(naux, nocc, nvir), lt(naux, nocc*nvir), &
-                x(nao, MAX(nlo, nvir)), y(MAX(nlo, nocc), MAX(nlo, nvir)), sd(naux, nlo))
+                sd(naux, nlo))
+      bare = z_zero
+      coulomb = z_zero
       DO iq = 1, nk
+         IF (MODULO(iq - 1, para_env%num_pe) /= para_env%mepos) CYCLE
          ! whitening transform T = V^1/2 M^-1
          minv(:, :) = m_q(:, :, iq)
          CALL herm_power(minv, -1.0_dp, ctrl%eps_ri_metric, nd_m)
@@ -105,7 +111,11 @@ CONTAINS
             ikq = kp%kpq(ik, iq)
             wk = kp%wkp(ik)
             ! raw projections of the LO pair densities and of the occupied-virtual transitions
+!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(DYNAMIC) &
+!$OMP SHARED(naux, nao, b3c, c_lo, kp, ik, ikq, nlo, nocc, nvir, ctrl, raw_d, raw_t) &
+!$OMP PRIVATE(ip, i, x, y)
             DO ip = 1, naux
+               IF (.NOT. ALLOCATED(x)) ALLOCATE (x(nao, MAX(nlo, nvir)), y(MAX(nlo, nocc), MAX(nlo, nvir)))
                CALL zmm('N', 'N', b3c(:, :, ip, ik, ikq), c_lo(:, :, ikq), x(:, 1:nlo))
                CALL zmm('C', 'N', c_lo(:, :, ik), x(:, 1:nlo), y(1:nlo, 1:nlo))
                DO i = 1, nlo
@@ -117,6 +127,7 @@ CONTAINS
                   raw_t(ip, :, :) = y(1:nocc, 1:nvir)
                END IF
             END DO
+!$OMP END PARALLEL DO
             CALL zmm('N', 'N', t, raw_d, d, alpha=CMPLX(wk, 0.0_dp, KIND=dp), beta=z_one)
             IF (ctrl%screening) THEN
                CALL zmm('N', 'N', t, RESHAPE(raw_t, [naux, nocc*nvir]), lt)
@@ -142,10 +153,10 @@ CONTAINS
          END IF
          bare(:, :, iq) = 0.5_dp*(bare(:, :, iq) + CONJG(TRANSPOSE(bare(:, :, iq))))
          coulomb(:, :, iq) = 0.5_dp*(coulomb(:, :, iq) + CONJG(TRANSPOSE(coulomb(:, :, iq))))
-         IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,I5,A,3F8.4,A,2I5)') "LRLOSC| q", iq, " =", kp%xq(:, iq), &
-            "   dropped M/V eigenvalues", nd_m, nd_v
       END DO
-      DEALLOCATE (minv, vsq, t, smat, eps, d, raw_d, raw_t, lt, x, y, sd)
+      CALL para_env%sum(bare)
+      CALL para_env%sum(coulomb)
+      DEALLOCATE (minv, vsq, t, smat, eps, d, raw_d, raw_t, lt, sd)
       CALL timestop(handle)
    END SUBROUTINE lrlosc_rpa_coulomb
 

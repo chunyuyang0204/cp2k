@@ -155,7 +155,8 @@ CONTAINS
          CALL lrlosc_build_3c(qs_env, kp, ri, orb, op, op_range, b3c)
          ALLOCATE (kappa%bare_q(lo%nlo, lo%nlo, kp%nk), kappa%coulomb_q(lo%nlo, lo%nlo, kp%nk), &
                    kappa%xc_q(lo%nlo, lo%nlo, kp%nk))
-         CALL lrlosc_rpa_coulomb(kp, ctrl, lo%c_lo, b3c, m_q, v_q, kappa%bare_q, kappa%coulomb_q, unit_nr)
+         CALL lrlosc_rpa_coulomb(kp, ctrl, lo%c_lo, b3c, m_q, v_q, kappa%bare_q, kappa%coulomb_q, unit_nr, &
+                                 para_env)
          DEALLOCATE (b3c, m_q, v_q)
          CALL lrlosc_basis_release(ri)
          kappa%xc_q = z_zero

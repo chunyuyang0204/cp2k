@@ -37,7 +37,8 @@ MODULE lrlosc_methods
                                               lrlosc_op_overlap
    USE lrlosc_kp_data,                  ONLY: lrlosc_collect_kp_data,&
                                               lrlosc_mesh_index
-   USE lrlosc_linalg,                   ONLY: z_zero,&
+   USE lrlosc_linalg,                   ONLY: herm_power,&
+                                              z_zero,&
                                               zmm
    USE lrlosc_localization,             ONLY: lrlosc_iao_coefficients,&
                                               lrlosc_localize
@@ -462,7 +463,9 @@ CONTAINS
          CALL close_file(iunit)
       END IF
       CALL para_env%bcast(lo%c_lo)
-      ! the MO gauge of the file is irrelevant: lo2co = C_lo^H S C with the CP2K MOs
+      ! the MO gauge of the file is irrelevant: lo2co = C_lo^H S C with the CP2K MOs. With a nearly
+      ! linearly dependent basis the overlaps of two codes differ slightly, so project lo2co onto the
+      ! nearest unitary matrix (polar factor) and rebuild C_lo = C lo2co^H from the CP2K MOs.
       ALLOCATE (sc(nao, kp%nmo), uu(nlo, nlo))
       err = 0.0_dp
       DO ik = 1, nk
@@ -473,10 +476,17 @@ CONTAINS
             uu(i, i) = uu(i, i) - 1.0_dp
          END DO
          err = MAX(err, MAXVAL(ABS(uu)))
+         ! polar factor U (U^H U)^-1/2
+         CALL zmm('C', 'N', lo%lo2co(:, :, ik), lo%lo2co(:, :, ik), uu)
+         CALL herm_power(uu, -0.5_dp, 0.0_dp)
+         sc(1:nlo, 1:kp%nmo) = lo%lo2co(:, :, ik)
+         CALL zmm('N', 'N', sc(1:nlo, 1:kp%nmo), uu, lo%lo2co(:, :, ik))
+         CALL zmm('N', 'C', kp%c(:, :, ik), lo%lo2co(:, :, ik), lo%c_lo(:, :, ik))
       END DO
       DEALLOCATE (sc, uu)
-      IF (err > 1.0E-6_dp) CALL cp_abort(__LOCATION__, &
-         "lrLOSC2: LO file orbitals are not a unitary rotation of the MOs")
+      IF (para_env%is_source()) WRITE (*, '(T3,A,T56,ES25.6)') &
+         "LRLOSC| LO file: max |U U^H - 1| before projection", err
+      IF (err > 1.0E-3_dp) CPABORT("lrLOSC2: LO file orbitals are not a unitary rotation of the MOs")
    END SUBROUTINE read_lo_file
 
 ! **************************************************************************************************

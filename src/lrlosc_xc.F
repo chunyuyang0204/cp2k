@@ -269,8 +269,8 @@ CONTAINS
          REAL(KIND=dp), DIMENSION(4, 4), INTENT(OUT)     :: f
 
          INTEGER                                         :: m, x, y
-         REAL(KIND=dp)                                   :: e_g, e_ga, e_gag, e_gaga, e_gg, ga, gt, &
-                                                            r_g, r_ga
+         REAL(KIND=dp)                                   :: e_g, e_ga, e_gag, e_gaga, e_gg, ga, gae, &
+                                                            gt, gte, r_g, r_ga
          REAL(KIND=dp), DIMENSION(3)                     :: na
          REAL(KIND=dp), DIMENSION(nderiv)                :: v
 
@@ -283,28 +283,38 @@ CONTAINS
          f(1, 1) = v(1) + 2.0_dp*v(2) + v(3)
          IF (.NOT. gga) RETURN
          ga = norm_drhoa(i, j, k)
-         IF (ga <= drho_cut) RETURN
          ! closed shell: grad rho = 2 grad rho_a, so both unit vectors coincide
          gt = 2.0_dp*ga
+         ! xc_prep_2nd_deriv divided every derivative once per gradient variable by MAX(|grad|, cutoff)
+         ! (divide_by_norm_drho); undo exactly that. The first derivatives are needed as e_g/g, whose
+         ! limit 2 de/dsigma stays finite for a vanishing gradient (e.g. at a nucleus).
+         gae = MAX(ga, drho_cut)
+         gte = MAX(gt, drho_cut)
+         IF (ga > 0.0_dp) THEN
+            e_ga = v(11)*gae/ga
+            e_g = v(12)*gte/gt
+         ELSE
+            e_ga = 0.0_dp
+            e_g = 0.0_dp
+         END IF
+         DO x = 1, 3
+            f(x + 1, x + 1) = e_ga + e_g
+         END DO
+         IF (ga <= 0.0_dp) RETURN
          DO x = 1, 3
             na(x) = drhoa(x)%array(i, j, k)/ga
          END DO
-         ! xc_prep_2nd_deriv has divided every derivative by the norm of each gradient variable
-         ! (divide_by_norm_drho): undo it, except for the first derivatives, needed as e_g/g
-         r_ga = (v(4) + v(5))*ga
-         r_g = (v(6) + v(7))*gt
-         e_gaga = v(8)*ga*ga
-         e_gag = v(9)*ga*gt
-         e_gg = v(10)*gt*gt
-         e_ga = v(11)
-         e_g = v(12)
+         r_ga = (v(4) + v(5))*gae
+         r_g = (v(6) + v(7))*gte
+         e_gaga = v(8)*gae*gae
+         e_gag = v(9)*gae*gte
+         e_gg = v(10)*gte*gte
          DO x = 1, 3
             f(1, x + 1) = (r_ga + r_g)*na(x)
             f(x + 1, 1) = f(1, x + 1)
             DO y = 1, 3
-               f(x + 1, y + 1) = (e_gaga + 2.0_dp*e_gag + e_gg - e_ga - e_g)*na(x)*na(y)
+               f(x + 1, y + 1) = f(x + 1, y + 1) + (e_gaga + 2.0_dp*e_gag + e_gg - e_ga - e_g)*na(x)*na(y)
             END DO
-            f(x + 1, x + 1) = f(x + 1, x + 1) + e_ga + e_g
          END DO
       END SUBROUTINE kernel_at
 

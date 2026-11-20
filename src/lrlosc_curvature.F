@@ -355,6 +355,7 @@ CONTAINS
 
 ! **************************************************************************************************
 !> \brief Energy and potential of the fixed-curvature correction; first-order band corrections
+!>        (degenerate parent bands within 1e-6 Ha are treated by degenerate perturbation theory)
 !> \param kp ...
 !> \param lo ...
 !> \param kappa_r (nlo, nlo, nk) on kp%rvec, including the head
@@ -372,6 +373,10 @@ CONTAINS
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: tmp, vk, vlo
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: lam_k, lam_r, pot_r
       INTEGER                                            :: i, ik, ir, n, nk, nlo, nmo
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: vsub
+      INTEGER                                            :: m
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: wsub
+      REAL(KIND=dp), PARAMETER                           :: eps_degen = 1.0E-6_dp
       REAL(KIND=dp)                                      :: e_spin
 
       nk = kp%nk
@@ -412,8 +417,25 @@ CONTAINS
          vk = 0.5_dp*(vk + CONJG(TRANSPOSE(vk)))
          CALL zmm('N', 'N', vk, lo%lo2co(:, :, ik), tmp)
          CALL zmm('C', 'N', lo%lo2co(:, :, ik), tmp, vlo)
-         DO n = 1, nmo
-            deps(n, ik) = REAL(vlo(n, n), dp)
+         ! first-order degenerate perturbation theory: within every group of degenerate parent
+         ! bands the corrections are the eigenvalues of V (gauge invariant)
+         n = 1
+         DO WHILE (n <= nmo)
+            m = n
+            DO WHILE (m < nmo)
+               IF (ABS(kp%eps(m + 1, ik) - kp%eps(n, ik)) > eps_degen) EXIT
+               m = m + 1
+            END DO
+            IF (m == n) THEN
+               deps(n, ik) = REAL(vlo(n, n), dp)
+            ELSE
+               ALLOCATE (vsub(m - n + 1, m - n + 1), wsub(m - n + 1))
+               vsub(:, :) = vlo(n:m, n:m)
+               CALL herm_eig(vsub, wsub)
+               deps(n:m, ik) = wsub
+               DEALLOCATE (vsub, wsub)
+            END IF
+            n = m + 1
          END DO
       END DO
       DEALLOCATE (lam_k, lam_r, pot_r, tmp, vk, vlo)

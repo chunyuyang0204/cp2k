@@ -91,6 +91,7 @@ MODULE lrlosc_types
       INTEGER                                     :: scf_max_iter = 10
       REAL(KIND=dp)                               :: scf_threshold = 1.0E-7_dp
       REAL(KIND=dp)                               :: ev_threshold = 1.0E-6_dp
+      REAL(KIND=dp)                               :: macro_eig_threshold = 1.0E-5_dp
       INTEGER                                     :: inner_max_iter = 100
       INTEGER                                     :: inner_ndiis = 8
       REAL(KIND=dp)                               :: inner_eps_energy = 1.0E-9_dp

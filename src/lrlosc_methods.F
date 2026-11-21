@@ -285,7 +285,7 @@ CONTAINS
             eps_macro(:, :) = kp%eps
             IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,I5,F22.12,ES16.4,A,ES12.4)') "LRLOSC| macro", imacro, &
                e_final, de, "  max |d eps|", MERGE(0.0_dp, deig, imacro == 1)
-            macro_ok = ABS(de) < ctrl%scf_threshold .AND. deig < ctrl%ev_threshold
+            macro_ok = ABS(de) < ctrl%scf_threshold .AND. deig < ctrl%macro_eig_threshold
             IF (macro_ok) EXIT
          END DO
          IF (.NOT. macro_ok .AND. ctrl%scf_mode == 4) THEN
@@ -613,6 +613,7 @@ CONTAINS
       CALL section_vals_val_get(section, "SCF_MAX_ITER", i_val=ctrl%scf_max_iter)
       CALL section_vals_val_get(section, "SCF_THRESHOLD", r_val=ctrl%scf_threshold)
       CALL section_vals_val_get(section, "EV_THRESHOLD", r_val=ctrl%ev_threshold)
+      CALL section_vals_val_get(section, "SCF_EIG_THRESHOLD", r_val=ctrl%macro_eig_threshold)
       CALL section_vals_val_get(section, "INNER_MAX_ITER", i_val=ctrl%inner_max_iter)
       CALL section_vals_val_get(section, "INNER_DIIS", i_val=ctrl%inner_ndiis)
       CALL section_vals_val_get(section, "INNER_EPS_ENERGY", r_val=ctrl%inner_eps_energy)

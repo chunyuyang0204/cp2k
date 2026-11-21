@@ -308,6 +308,14 @@ CONTAINS
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
+      CALL keyword_create(keyword, __LOCATION__, name="SCF_EIG_THRESHOLD", &
+                          description="Largest change of a corrected eigenvalue [Hartree] between macro "// &
+                          "iterations of SCF 4 (together with SCF_THRESHOLD); it must stay above the "// &
+                          "eigenvalue noise of the inner density SCF.", &
+                          usage="SCF_EIG_THRESHOLD 1.0E-5", default_r_val=1.0E-5_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
       CALL keyword_create(keyword, __LOCATION__, name="INNER_MAX_ITER", &
                           description="Maximum iterations of the density SCF with frozen curvature.", &
                           usage="INNER_MAX_ITER 100", default_i_val=100)

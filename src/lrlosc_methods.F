@@ -97,7 +97,9 @@ CONTAINS
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: umo, vk
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :) :: pk
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: hfull, tmpv
-      REAL(KIND=dp)                                      :: e_tmp, gap_full
+      LOGICAL                                            :: macro_ok
+      REAL(KIND=dp)                                      :: deig, e_tmp, gap_full
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: eps_macro
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: wfull
       INTEGER                                            :: ikind
       TYPE(gth_potential_type), POINTER                  :: gth_pot
@@ -257,6 +259,8 @@ CONTAINS
          ! micro SCF-lrLOSC: ev curvature at the current density, then the density at frozen curvature
          eps_dfa(:, :) = eps_par
          e_prev = e_parent
+         macro_ok = .FALSE.
+         ALLOCATE (eps_macro(kp%nmo, kp%nk))
          IF (unit_nr > 0) WRITE (unit_nr, '(/,T3,A)') "LRLOSC| macro iterations: ev curvature, then density"
          DO imacro = 1, MERGE(1, ctrl%scf_max_iter, ctrl%scf_mode == 5)
             CALL ev_loop(ctrl%scf_max_iter, .TRUE.)
@@ -274,10 +278,17 @@ CONTAINS
             converged = converged .AND. inner_ok
             de = e_final - e_prev
             e_prev = e_final
-            IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,I5,F22.12,ES16.4)') "LRLOSC| macro", imacro, e_final, de
-            IF (ABS(de) < ctrl%scf_threshold) EXIT
+            ! the energy alone can be stationary while the curvature still changes (separate LOs keep the
+            ! density): require two macro steps and stationary corrected eigenvalues as well
+            deig = HUGE(1.0_dp)
+            IF (imacro > 1) deig = MAXVAL(ABS(kp%eps - eps_macro))
+            eps_macro(:, :) = kp%eps
+            IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,I5,F22.12,ES16.4,A,ES12.4)') "LRLOSC| macro", imacro, &
+               e_final, de, "  max |d eps|", MERGE(0.0_dp, deig, imacro == 1)
+            macro_ok = ABS(de) < ctrl%scf_threshold .AND. deig < ctrl%ev_threshold
+            IF (macro_ok) EXIT
          END DO
-         IF (ABS(de) >= ctrl%scf_threshold .AND. ctrl%scf_mode == 4) THEN
+         IF (.NOT. macro_ok .AND. ctrl%scf_mode == 4) THEN
             converged = .FALSE.
             CPWARN("lrLOSC2: SCF 4 macro iterations did not converge")
          END IF
@@ -344,6 +355,7 @@ CONTAINS
       DEALLOCATE (deps, eps_par, eps_dfa, eps_resp, vk, umo)
       IF (ALLOCATED(eps_deg)) DEALLOCATE (eps_deg)
       IF (ALLOCATED(pk)) DEALLOCATE (pk)
+      IF (ALLOCATED(eps_macro)) DEALLOCATE (eps_macro)
 
       CALL lrlosc_kappa_release(kappa)
       CALL lrlosc_lo_release(lo)

@@ -42,7 +42,8 @@ MODULE lrlosc_methods
                                               lrlosc_op_overlap
    USE lrlosc_kp_data,                  ONLY: lrlosc_collect_kp_data,&
                                               lrlosc_mesh_index
-   USE lrlosc_linalg,                   ONLY: herm_power,&
+   USE lrlosc_linalg,                   ONLY: herm_eig,&
+                                              herm_power,&
                                               z_zero,&
                                               zmm
    USE lrlosc_localization,             ONLY: lrlosc_iao_coefficients,&
@@ -95,6 +96,9 @@ CONTAINS
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: iao_atom
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: umo, vk
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :) :: pk
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: hfull, tmpv
+      REAL(KIND=dp)                                      :: e_tmp, gap_full
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: wfull
       INTEGER                                            :: ikind
       TYPE(gth_potential_type), POINTER                  :: gth_pot
       TYPE(sgp_potential_type), POINTER                  :: sgp_pot
@@ -287,6 +291,22 @@ CONTAINS
       IF (LEN_TRIM(ctrl%kappa_file_write) > 0) CALL write_kappa_file(ctrl%kappa_file_write, kp, kappa%kappa_r, &
                                                                       para_env)
 
+      ! full-H spectrum of the frozen-density modes: eigenvalues of diag(eps_parent) + <m|V(k)|n>
+      gap_full = 0.0_dp
+      IF (ctrl%scf_mode == 0 .OR. ctrl%scf_mode == 2 .OR. ctrl%scf_mode == 3) THEN
+         CALL lrlosc_lo_potential(kp, lo%lo2co, kappa%kappa_r, e_tmp, vk)
+         ALLOCATE (hfull(kp%nmo, kp%nmo), tmpv(lo%nlo, kp%nmo), wfull(kp%nmo, kp%nk))
+         DO ik = 1, kp%nk
+            CALL zmm('N', 'N', vk(:, :, ik), lo%lo2co(:, :, ik), tmpv)
+            CALL zmm('C', 'N', lo%lo2co(:, :, ik), tmpv, hfull)
+            DO n = 1, kp%nmo
+               hfull(n, n) = hfull(n, n) + eps_par(n, ik)
+            END DO
+            CALL herm_eig(hfull, wfull(:, ik))
+         END DO
+         gap_full = MINVAL(wfull(kp%nocc + 1, :)) - MAXVAL(wfull(kp%nocc, :))
+         DEALLOCATE (hfull, tmpv, wfull)
+      END IF
       IF (unit_nr > 0) THEN
          nocc = kp%nocc
          vbm = MAXVAL(eps_par(nocc, :))
@@ -304,6 +324,9 @@ CONTAINS
             WRITE (unit_nr, '(T3,A,T56,F25.12)') "LRLOSC| energy correction per cell [Hartree]", e_final - e_parent
          END IF
          WRITE (unit_nr, '(T3,A,T56,F25.12)') "LRLOSC| parent gap [eV]", gap_old*evolt
+         IF (ctrl%scf_mode == 0 .OR. ctrl%scf_mode == 2 .OR. ctrl%scf_mode == 3) THEN
+            WRITE (unit_nr, '(T3,A,T56,F25.12)') "LRLOSC| corrected gap (full H) [eV]", gap_full*evolt
+         END IF
          IF (ctrl%scf_mode == 0) THEN
             WRITE (unit_nr, '(T3,A,T56,F25.12)') "LRLOSC| corrected gap (first order) [eV]", gap_new*evolt
          ELSE

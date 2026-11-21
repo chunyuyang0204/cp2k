@@ -38,6 +38,7 @@ MODULE lrlosc_methods
                                               lrlosc_coulomb_q,&
                                               lrlosc_lattice_2c,&
                                               lrlosc_metric_operator,&
+                                              lrlosc_op_dx,&
                                               lrlosc_op_overlap
    USE lrlosc_kp_data,                  ONLY: lrlosc_collect_kp_data,&
                                               lrlosc_mesh_index
@@ -49,16 +50,21 @@ MODULE lrlosc_methods
    USE lrlosc_types,                    ONLY: &
         lrlosc_control_type, lrlosc_guess_identity, lrlosc_head_gb, lrlosc_kappa_release, &
         lrlosc_kappa_type, lrlosc_kp_release, lrlosc_kp_type, lrlosc_lo_release, lrlosc_lo_type, &
-        lrlosc_metric_overlap, lrlosc_xc_grid_atomic, lrlosc_xc_grid_auto, lrlosc_xc_grid_pw
+        lrlosc_metric_overlap, lrlosc_xc_grid_atomic, lrlosc_xc_grid_auto, lrlosc_xc_grid_pw, &
+        lrlosc_diel_input, lrlosc_diel_parent_rpa
    USE lrlosc_scf,                      ONLY: lrlosc_density_scf
    USE lrlosc_xc,                       ONLY: lrlosc_xc_curvature
    USE integral_library_types,          ONLY: coulomb_operator_type
    USE message_passing,                 ONLY: mp_para_env_release,&
                                               mp_para_env_type
    USE physcon,                         ONLY: evolt
+   USE external_potential_types,        ONLY: gth_potential_type,&
+                                              sgp_potential_type
    USE qs_energy_types,                 ONLY: qs_energy_type
    USE qs_environment_types,            ONLY: get_qs_env,&
                                               qs_environment_type
+   USE qs_kind_types,                   ONLY: get_qs_kind,&
+                                              qs_kind_type
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -88,6 +94,11 @@ CONTAINS
       INTEGER                                            :: handle, i, iat, ik, n, nocc, unit_nr
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: iao_atom
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: umo, vk
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :) :: pk
+      INTEGER                                            :: ikind
+      TYPE(gth_potential_type), POINTER                  :: gth_pot
+      TYPE(sgp_potential_type), POINTER                  :: sgp_pot
+      TYPE(qs_kind_type), DIMENSION(:), POINTER          :: qs_kind_set
       INTEGER                                            :: imacro
       LOGICAL                                            :: converged, inner_ok
       REAL(KIND=dp)                                      :: cbm, de, e_final, e_parent, e_prev, energy, &
@@ -138,6 +149,30 @@ CONTAINS
       IF (serr > 1.0E-6_dp) CALL cp_abort(__LOCATION__, &
          "lrLOSC2: internal Bloch/overlap conventions disagree with CP2K")
       DEALLOCATE (sorb)
+      IF (ctrl%dielectric_mode == lrlosc_diel_parent_rpa) THEN
+         ! the optical head needs the local velocity -i nabla: all-electron references only
+         CALL get_qs_env(qs_env, qs_kind_set=qs_kind_set)
+         DO ikind = 1, SIZE(qs_kind_set)
+            NULLIFY (gth_pot, sgp_pot)
+            CALL get_qs_kind(qs_kind_set(ikind), gth_potential=gth_pot, sgp_potential=sgp_pot)
+            IF (ASSOCIATED(gth_pot) .OR. ASSOCIATED(sgp_pot)) CALL cp_abort(__LOCATION__, &
+               "lrLOSC2: DIELECTRIC_MODE PARENT_RPA needs an all-electron (GAPW) reference; "// &
+               "pseudopotentials need the nonlocal [r, V_nl] velocity term")
+         END DO
+         ALLOCATE (pk(kp%nao, kp%nao, 3, kp%nk), sorb(kp%nao, kp%nao, kp%nk))
+         DO i = 1, 3
+            CALL lrlosc_lattice_2c(qs_env, kp, orb, orb, lrlosc_op_dx + i - 1, op, 0.0_dp, kp%xkp, sorb)
+            pk(:, :, i, :) = CMPLX(0.0_dp, -1.0_dp, KIND=dp)*sorb
+         END DO
+         serr = 0.0_dp
+         DO ik = 1, kp%nk
+            DO i = 1, 3
+               serr = MAX(serr, MAXVAL(ABS(pk(:, :, i, ik) - CONJG(TRANSPOSE(pk(:, :, i, ik))))))
+            END DO
+         END DO
+         IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,T56,ES25.6)') "LRLOSC| max |p(k) - p(k)^H|", serr
+         DEALLOCATE (sorb)
+      END IF
 
       ! 2. localized orbitals
       IF (LEN_TRIM(ctrl%lo_file_read) > 0) THEN
@@ -285,6 +320,7 @@ CONTAINS
       END IF
       DEALLOCATE (deps, eps_par, eps_dfa, eps_resp, vk, umo)
       IF (ALLOCATED(eps_deg)) DEALLOCATE (eps_deg)
+      IF (ALLOCATED(pk)) DEALLOCATE (pk)
 
       CALL lrlosc_kappa_release(kappa)
       CALL lrlosc_lo_release(lo)
@@ -303,8 +339,16 @@ CONTAINS
 
          REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: xc_charges
 
-         CALL lrlosc_rpa_coulomb(kp, ctrl, lo%c_lo, b3c, q_list, m_q, v_q, kappa%bare_q, kappa%coulomb_q, &
-                                 para_env, para_env_grp)
+         IF (ctrl%dielectric_mode == lrlosc_diel_parent_rpa) THEN
+            CALL lrlosc_rpa_coulomb(kp, ctrl, lo%c_lo, lo%lo2co, b3c, q_list, m_q, v_q, kappa%bare_q, &
+                                    kappa%coulomb_q, para_env, para_env_grp, pk=pk, dielectric=kappa%dielectric)
+            IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,/,(T3,A,T29,3F17.10))') &
+               "LRLOSC| parent-RPA macroscopic dielectric", ("LRLOSC|", kappa%dielectric(i, :), i=1, 3)
+         ELSE
+            CALL lrlosc_rpa_coulomb(kp, ctrl, lo%c_lo, lo%lo2co, b3c, q_list, m_q, v_q, kappa%bare_q, &
+                                    kappa%coulomb_q, para_env, para_env_grp)
+            kappa%dielectric(:, :) = ctrl%dielectric
+         END IF
          IF (do_xc .AND. ctrl%include_xc) THEN
             ALLOCATE (xc_charges(lo%nlo))
             CALL lrlosc_xc_curvature(qs_env, kp, orb, lo%c_lo, ctrl, kappa%xc_q, xc_charges, unit_nr)
@@ -526,6 +570,10 @@ CONTAINS
       CALL section_vals_val_get(section, "XC_GRID", i_val=ctrl%xc_grid)
       CALL section_vals_val_get(section, "XC_RADIAL_POINTS", i_val=ctrl%xc_nrad)
       CALL section_vals_val_get(section, "XC_ANGULAR_POINTS", i_val=ctrl%xc_nang)
+      CALL section_vals_val_get(section, "DIELECTRIC_MODE", i_val=ctrl%dielectric_mode)
+      CALL section_vals_val_get(section, "DEGENERATE_RESPONSE", i_val=ctrl%degen_response)
+      CALL section_vals_val_get(section, "DEGENERATE_RESPONSE_POWER", r_val=ctrl%degen_power)
+      IF (ctrl%degen_power < 1.0_dp) CPABORT("lrLOSC2: DEGENERATE_RESPONSE_POWER must be >= 1")
       CALL section_vals_val_get(section, "SCF", i_val=ctrl%scf_mode)
       CALL section_vals_val_get(section, "SCF_MAX_ITER", i_val=ctrl%scf_max_iter)
       CALL section_vals_val_get(section, "SCF_THRESHOLD", r_val=ctrl%scf_threshold)
@@ -550,8 +598,9 @@ CONTAINS
       ELSE
          CPABORT("lrLOSC2: DIELECTRIC takes one value or a 3x3 tensor (9 values)")
       END IF
-      IF (ctrl%coulomb_head == lrlosc_head_gb .AND. ANY([(ctrl%dielectric(i, i), i=1, 3)] <= 0.0_dp)) &
-         CPABORT("lrLOSC2: COULOMB_HEAD GB needs a positive DIELECTRIC")
+      IF (ctrl%coulomb_head == lrlosc_head_gb .AND. ctrl%dielectric_mode == lrlosc_diel_input .AND. &
+          ANY([(ctrl%dielectric(i, i), i=1, 3)] <= 0.0_dp)) &
+         CPABORT("lrLOSC2: COULOMB_HEAD GB needs DIELECTRIC > 0 or DIELECTRIC_MODE PARENT_RPA")
       IF (ctrl%loc_guess == lrlosc_guess_identity) CONTINUE
    END SUBROUTINE read_control
 

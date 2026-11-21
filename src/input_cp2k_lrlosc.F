@@ -20,7 +20,12 @@ MODULE input_cp2k_lrlosc
                                               section_type
    USE input_val_types,                 ONLY: real_t
    USE kinds,                           ONLY: dp
-   USE lrlosc_types,                    ONLY: lrlosc_guess_identity,&
+   USE lrlosc_types,                    ONLY: lrlosc_degen_none,&
+                                              lrlosc_degen_power,&
+                                              lrlosc_degen_smoothstep,&
+                                              lrlosc_diel_input,&
+                                              lrlosc_diel_parent_rpa,&
+                                              lrlosc_guess_identity,&
                                               lrlosc_guess_random,&
                                               lrlosc_head_gb,&
                                               lrlosc_head_none,&
@@ -174,6 +179,38 @@ CONTAINS
                           description="Ion-clamped macroscopic dielectric constant (one value) or Cartesian "// &
                           "tensor (nine values) used by the GB head.", &
                           usage="DIELECTRIC 2.5", type_of_var=real_t, n_var=-1, default_r_vals=[0.0_dp])
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="DIELECTRIC_MODE", &
+                          description="Source of the dielectric tensor of the GB head. PARENT_RPA computes "// &
+                          "the ion-clamped macroscopic RPA dielectric (q -> 0, Hartree local fields "// &
+                          "eliminated) from the same response energies as the curvature; in SCF 2-5 it is "// &
+                          "updated with the corrected energies. All-electron (GAPW) references only.", &
+                          usage="DIELECTRIC_MODE PARENT_RPA", default_i_val=lrlosc_diel_input, &
+                          enum_c_vals=s2a("INPUT", "PARENT_RPA"), &
+                          enum_i_vals=[lrlosc_diel_input, lrlosc_diel_parent_rpa], &
+                          enum_desc=s2a("Use the DIELECTRIC keyword", &
+                                        "Macroscopic RPA dielectric of the reference"))
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="DEGENERATE_RESPONSE", &
+                          description="Occupation-constrained response (lib_lrLOSC degenerateResponse): "// &
+                          "response that shares LO occupation is removed smoothly with weight r(s) of the "// &
+                          "occupation-sharing strength s, in the curvature and the PARENT_RPA dielectric.", &
+                          usage="DEGENERATE_RESPONSE SMOOTHSTEP", default_i_val=lrlosc_degen_none, &
+                          enum_c_vals=s2a("NONE", "POWER", "SMOOTHSTEP"), &
+                          enum_i_vals=[lrlosc_degen_none, lrlosc_degen_power, lrlosc_degen_smoothstep], &
+                          enum_desc=s2a("Plain static RPA (lib degenerateResponse=False)", &
+                                        "r(s) = s^p", &
+                                        "r(s) = (6s^5-15s^4+10s^3)^p (lib default for degenerateResponse=True)"))
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="DEGENERATE_RESPONSE_POWER", &
+                          description="Removal power p >= 1 of DEGENERATE_RESPONSE.", &
+                          usage="DEGENERATE_RESPONSE_POWER 1.0", default_r_val=1.0_dp)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 

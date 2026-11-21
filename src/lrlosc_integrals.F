@@ -73,7 +73,10 @@ MODULE lrlosc_integrals
 
    ! operator selector for the two-centre lattice sums
    INTEGER, PARAMETER, PUBLIC :: lrlosc_op_overlap = 1, &
-                                 lrlosc_op_coulomb = 2
+                                 lrlosc_op_coulomb = 2, &
+                                 lrlosc_op_dx = 11, &
+                                 lrlosc_op_dy = 12, &
+                                 lrlosc_op_dz = 13
 
    PUBLIC :: lrlosc_basis_init, lrlosc_basis_release, lrlosc_lattice_2c, lrlosc_build_3c, &
              lrlosc_coulomb_q, lrlosc_metric_operator
@@ -198,6 +201,7 @@ CONTAINS
       INTEGER, DIMENSION(:, :), POINTER                  :: first_sgfa, first_sgfb
       REAL(KIND=dp)                                      :: dab
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: sab, tmp
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: dsab
       REAL(KIND=dp), DIMENSION(:), POINTER               :: set_radius_a, set_radius_b
       REAL(KIND=dp), DIMENSION(:, :), POINTER            :: rpgfa, rpgfb, scon_a, scon_b, sphi_a, &
                                                             sphi_b, zeta, zetb
@@ -217,16 +221,27 @@ CONTAINS
          sgfa = first_sgfa(1, iset)
          DO jset = 1, nsetb
             sgfb = first_sgfb(1, jset)
-            IF (op_kind == lrlosc_op_overlap) THEN
+            IF (op_kind == lrlosc_op_overlap .OR. op_kind >= lrlosc_op_dx) THEN
                IF (set_radius_a(iset) + set_radius_b(jset) < dab) CYCLE
                ! overlap_ab uses the compact layout (no l < lmin rows) contracted with scon
                ncoa = npgfa(iset)*(ncoset(la_max(iset)) - ncoset(la_min(iset) - 1))
                ncob = npgfb(jset)*(ncoset(lb_max(jset)) - ncoset(lb_min(jset) - 1))
                ALLOCATE (sab(ncoa, ncob), tmp(nsgfa(iset), ncob))
                sab = 0.0_dp
-               CALL overlap_ab(la_max(iset), la_min(iset), npgfa(iset), rpgfa(:, iset), zeta(:, iset), &
-                               lb_max(jset), lb_min(jset), npgfb(jset), rpgfb(:, jset), zetb(:, jset), &
-                               rab, sab=sab)
+               IF (op_kind == lrlosc_op_overlap) THEN
+                  CALL overlap_ab(la_max(iset), la_min(iset), npgfa(iset), rpgfa(:, iset), zeta(:, iset), &
+                                  lb_max(jset), lb_min(jset), npgfb(jset), rpgfb(:, jset), zetb(:, jset), &
+                                  rab, sab=sab)
+               ELSE
+                  ! (a| d/dA_x |b) = (a| d/dx |b): derivative of the overlap with respect to centre a
+                  ALLOCATE (dsab(ncoa, ncob, 3))
+                  dsab = 0.0_dp
+                  CALL overlap_ab(la_max(iset), la_min(iset), npgfa(iset), rpgfa(:, iset), zeta(:, iset), &
+                                  lb_max(jset), lb_min(jset), npgfb(jset), rpgfb(:, jset), zetb(:, jset), &
+                                  rab, dab=dsab)
+                  sab(:, :) = dsab(:, :, op_kind - lrlosc_op_dx + 1)
+                  DEALLOCATE (dsab)
+               END IF
                tmp = MATMUL(TRANSPOSE(scon_a(1:ncoa, sgfa:sgfa + nsgfa(iset) - 1)), sab)
                block(sgfa:sgfa + nsgfa(iset) - 1, sgfb:sgfb + nsgfb(jset) - 1) = &
                   MATMUL(tmp, scon_b(1:ncob, sgfb:sgfb + nsgfb(jset) - 1))

@@ -32,6 +32,8 @@ MODULE lrlosc_curvature
                                               zmm
    USE message_passing,                 ONLY: mp_para_env_type
    USE lrlosc_types,                    ONLY: lrlosc_control_type,&
+                                              lrlosc_degen_none,&
+                                              lrlosc_degen_smoothstep,&
                                               lrlosc_head_gb,&
                                               lrlosc_kappa_type,&
                                               lrlosc_kp_type,&
@@ -53,10 +55,22 @@ MODULE lrlosc_curvature
 CONTAINS
 
 ! **************************************************************************************************
-!> \brief Bare and screened Coulomb curvatures kappa(nlo, nlo, nq), unweighted in q
+!> \brief Bare and screened Coulomb curvatures kappa(nlo, nlo, nq), unweighted in q, and optionally the
+!>        macroscopic RPA dielectric (parent-RPA head) from the Gamma block.
+!>
+!>        Without the occupation constraint the closed-shell metric uses one orientation and the factor
+!>        four. With DEGENERATE_RESPONSE both orientations occ(k)->vir(k+q) and vir(k)->occ(k+q) enter
+!>        with the factor two (lib_lrLOSC), and the response sharing LO occupation is removed smoothly:
+!>          J_(lr),p = sqrt(w_k) <LO_p|l> <r|LO_p>,  X = sum sqrt(2 w) L J / gap,
+!>          kappa_H += (D^H eps^-1 X) T K T^H (X^H eps^-1 D),
+!>        with T, K from the occupation-mode kernel. At q = 0 the optical head
+!>        h_x,lr = (-1 if reversed) sqrt(4 pi/Omega) <l|-i d/dx|r>/gap gives
+!>          eps_M = 1 + sum h h^H/gap - W^H eps^-1 W  (- the occupation correction),
+!>        W_P,x = sum L h^*/gap, i.e. the Hartree local fields are eliminated (Schur complement).
 !> \param kp ...
 !> \param ctrl ...
 !> \param c_lo (nao, nlo, nk)
+!> \param lo2co (nlo, nmo, nk) = C_lo^H S C, used by the occupation constraint
 !> \param b3c (nao, nao, naux, nk, iq) = (P|op| phi*_k,mu phi_k+q,nu) for q = q_list(iq)
 !> \param q_list q points owned by this rank's q group
 !> \param m_q RI metric (naux, naux, nq)
@@ -65,26 +79,37 @@ CONTAINS
 !> \param coulomb ...
 !> \param para_env all ranks
 !> \param para_env_grp ranks of the q group; they share the k points of every owned q
+!> \param pk momentum -i d/dx (nao, nao, 3, nk); with dielectric, requests the parent-RPA tensor
+!> \param dielectric (3, 3) macroscopic dielectric, replicated on exit
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_rpa_coulomb(kp, ctrl, c_lo, b3c, q_list, m_q, v_q, bare, coulomb, para_env, para_env_grp)
+   SUBROUTINE lrlosc_rpa_coulomb(kp, ctrl, c_lo, lo2co, b3c, q_list, m_q, v_q, bare, coulomb, para_env, &
+                                 para_env_grp, pk, dielectric)
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_control_type), INTENT(IN)              :: ctrl
-      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: c_lo
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: c_lo, lo2co
       COMPLEX(KIND=dp), DIMENSION(:, :, :, :, :), &
          INTENT(IN)                                      :: b3c
       INTEGER, DIMENSION(:), INTENT(IN)                  :: q_list
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: m_q, v_q
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)  :: bare, coulomb
       TYPE(mp_para_env_type), POINTER                    :: para_env, para_env_grp
+      COMPLEX(KIND=dp), DIMENSION(:, :, :, :), &
+         INTENT(IN), OPTIONAL                            :: pk
+      REAL(KIND=dp), DIMENSION(3, 3), INTENT(OUT), &
+         OPTIONAL                                        :: dielectric
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'lrlosc_rpa_coulomb'
 
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: d, eps, lt, minv, raw_d, sd, smat, t, &
-                                                            vsq, x, y
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: raw_t
-      INTEGER                                            :: a, handle, i, ik, ikq, ip, iq, iql, naux, &
-                                                            nao, nd_m, nd_v, nk, nlo, nocc, nvir
-      REAL(KIND=dp)                                      :: gap, wk
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: ck, coupling, d, eps, gram, hfac, igram, jrow, &
+                                                            kmat, lt, minv, mom, ohead, pmx, raw_d, raw_t, &
+                                                            scr, sol, src, t, tmode, vsq, wings, x, &
+                                                            xaux, y
+      COMPLEX(KIND=dp), DIMENSION(3, 3)                  :: head, epsm
+      INTEGER :: handle, i, ia, idir, ik, ikq, il, iori, ip, iq, iql, ir, l0, n, naux, nao, nd_m, &
+         nd_v, nk, nl, nlo, nmode, nocc, nori, nr, nsrc, ntr, nvir, r0
+      LOGICAL                                            :: do_occ, do_opt, gamma_here, rev
+      REAL(KIND=dp)                                      :: sgn, spin, wk
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: gaps
 
       CALL timeset(routineN, handle)
       nk = kp%nk
@@ -93,13 +118,21 @@ CONTAINS
       nocc = kp%nocc
       nvir = kp%nmo - nocc
       naux = SIZE(m_q, 1)
-      ALLOCATE (minv(naux, naux), vsq(naux, naux), t(naux, naux), smat(naux, naux), eps(naux, naux), &
-                d(naux, nlo), raw_d(naux, nlo), raw_t(naux, nocc, nvir), lt(naux, nocc*nvir), &
-                sd(naux, nlo))
+      ntr = nocc*nvir
+      do_occ = ctrl%degen_response /= lrlosc_degen_none .AND. ctrl%screening
+      do_opt = PRESENT(pk) .AND. PRESENT(dielectric)
+      nori = MERGE(2, 1, do_occ)
+      spin = MERGE(2.0_dp, 4.0_dp, do_occ)
+      IF (PRESENT(dielectric)) dielectric = 0.0_dp
+      ALLOCATE (minv(naux, naux), vsq(naux, naux), t(naux, naux), eps(naux, naux), d(naux, nlo), &
+                raw_d(naux, nlo), raw_t(naux, ntr), lt(naux, ntr), gaps(ntr), xaux(naux, nlo), &
+                gram(nlo, nlo), igram(nlo, nlo), jrow(ntr, nlo), wings(naux, 3), ohead(3, nlo), &
+                hfac(3, ntr), mom(MAX(nocc, nvir), MAX(nocc, nvir)), tmode(nlo, nlo), kmat(nlo, nlo))
       bare = z_zero
       coulomb = z_zero
       DO iql = 1, SIZE(q_list)
          iq = q_list(iql)
+         gamma_here = do_opt .AND. iq == kp%gamma_q
          ! whitening transform T = V^1/2 M^-1
          minv(:, :) = m_q(:, :, iq)
          CALL herm_power(minv, -1.0_dp, ctrl%eps_ri_metric, nd_m)
@@ -107,54 +140,179 @@ CONTAINS
          CALL herm_power(vsq, 0.5_dp, ctrl%eps_coulomb, nd_v)
          CALL zmm('N', 'N', vsq, minv, t)
          d = z_zero
-         smat = z_zero
+         eps = z_zero
+         xaux = z_zero
+         gram = z_zero
+         igram = z_zero
+         head = z_zero
+         wings = z_zero
+         ohead = z_zero
          DO ik = 1, nk
             IF (MODULO(ik - 1, para_env_grp%num_pe) /= para_env_grp%mepos) CYCLE
             ikq = kp%kpq(ik, iq)
             wk = kp%wkp(ik)
-            ! raw projections of the LO pair densities and of the occupied-virtual transitions
-!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(DYNAMIC) &
-!$OMP SHARED(naux, nao, b3c, c_lo, kp, ik, ikq, iql, nlo, nocc, nvir, ctrl, raw_d, raw_t) &
-!$OMP PRIVATE(ip, i, x, y)
-            DO ip = 1, naux
-               IF (.NOT. ALLOCATED(x)) ALLOCATE (x(nao, MAX(nlo, nvir)), y(MAX(nlo, nocc), MAX(nlo, nvir)))
-               CALL zmm('N', 'N', b3c(:, :, ip, ik, iql), c_lo(:, :, ikq), x(:, 1:nlo))
-               CALL zmm('C', 'N', c_lo(:, :, ik), x(:, 1:nlo), y(1:nlo, 1:nlo))
-               DO i = 1, nlo
-                  raw_d(ip, i) = y(i, i)
-               END DO
-               IF (ctrl%screening) THEN
-                  CALL zmm('N', 'N', b3c(:, :, ip, ik, iql), kp%c(:, nocc + 1:kp%nmo, ikq), x(:, 1:nvir))
-                  CALL zmm('C', 'N', kp%c(:, 1:nocc, ik), x(:, 1:nvir), y(1:nocc, 1:nvir))
-                  raw_t(ip, :, :) = y(1:nocc, 1:nvir)
+            DO iori = 1, nori
+               rev = iori == 2
+               ! left orbitals at k, right orbitals at k+q
+               IF (rev) THEN
+                  l0 = nocc
+                  nl = nvir
+                  r0 = 0
+                  nr = nocc
+               ELSE
+                  l0 = 0
+                  nl = nocc
+                  r0 = nocc
+                  nr = nvir
                END IF
-            END DO
+               ! raw projections of the LO pair densities and of the transitions
+!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(DYNAMIC) &
+!$OMP SHARED(naux, nao, b3c, c_lo, kp, ik, ikq, iql, nlo, ctrl, raw_d, raw_t, rev, l0, nl, r0, nr) &
+!$OMP PRIVATE(ip, i, il, x, y)
+               DO ip = 1, naux
+                  IF (.NOT. ALLOCATED(x)) ALLOCATE (x(nao, MAX(nlo, kp%nmo)), y(MAX(nlo, kp%nmo), MAX(nlo, kp%nmo)))
+                  IF (.NOT. rev) THEN
+                     CALL zmm('N', 'N', b3c(:, :, ip, ik, iql), c_lo(:, :, ikq), x(:, 1:nlo))
+                     CALL zmm('C', 'N', c_lo(:, :, ik), x(:, 1:nlo), y(1:nlo, 1:nlo))
+                     DO i = 1, nlo
+                        raw_d(ip, i) = y(i, i)
+                     END DO
+                  END IF
+                  IF (ctrl%screening) THEN
+                     CALL zmm('N', 'N', b3c(:, :, ip, ik, iql), kp%c(:, r0 + 1:r0 + nr, ikq), x(:, 1:nr))
+                     CALL zmm('C', 'N', kp%c(:, l0 + 1:l0 + nl, ik), x(:, 1:nr), y(1:nl, 1:nr))
+                     DO i = 1, nr
+                        DO il = 1, nl
+                           raw_t(ip, (i - 1)*nl + il) = y(il, i)
+                        END DO
+                     END DO
+                  END IF
+               END DO
 !$OMP END PARALLEL DO
-            CALL zmm('N', 'N', t, raw_d, d, alpha=CMPLX(wk, 0.0_dp, KIND=dp), beta=z_one)
-            IF (ctrl%screening) THEN
-               CALL zmm('N', 'N', t, RESHAPE(raw_t, [naux, nocc*nvir]), lt)
-               DO a = 1, nvir
-                  DO i = 1, nocc
-                     gap = kp%eps(nocc + a, ikq) - kp%eps(i, ik)
-                     IF (gap <= 1.0E-10_dp) CALL cp_abort(__LOCATION__, &
+               IF (.NOT. rev) CALL zmm('N', 'N', t, raw_d, d, alpha=CMPLX(wk, 0.0_dp, KIND=dp), beta=z_one)
+               IF (.NOT. ctrl%screening) CYCLE
+               CALL zmm('N', 'N', t, raw_t, lt)
+               DO ir = 1, nr
+                  DO il = 1, nl
+                     ia = (ir - 1)*nl + il
+                     gaps(ia) = kp%eps(r0 + ir, ikq) - kp%eps(l0 + il, ik)
+                     IF (rev) gaps(ia) = -gaps(ia)
+                     IF (gaps(ia) <= 1.0E-10_dp) CALL cp_abort(__LOCATION__, &
                         "lrLOSC2: non-positive transition gap")
-                     lt(:, (a - 1)*nocc + i) = lt(:, (a - 1)*nocc + i)*SQRT(4.0_dp*wk/gap)
                   END DO
                END DO
-               CALL zmm('N', 'C', lt, lt, smat, beta=z_one)
-            END IF
+               ! occupation rows J_(lr),p = sqrt(w) <LO_p|l><r|LO_p> (lo2co = <LO|MO>)
+               IF (do_occ) THEN
+                  DO i = 1, nlo
+                     DO ir = 1, nr
+                        DO il = 1, nl
+                           jrow((ir - 1)*nl + il, i) = SQRT(wk)*lo2co(i, l0 + il, ik)*CONJG(lo2co(i, r0 + ir, ikq))
+                        END DO
+                     END DO
+                  END DO
+                  CALL zmm('C', 'N', jrow, jrow, gram, beta=z_one)
+                  DO ia = 1, ntr
+                     jrow(ia, :) = jrow(ia, :)/gaps(ia)
+                  END DO
+                  ! jrow now holds J / gap
+               END IF
+               ! optical head at q = 0
+               IF (gamma_here) THEN
+                  sgn = MERGE(-1.0_dp, 1.0_dp, rev)
+                  DO idir = 1, 3
+                     ALLOCATE (pmx(nao, nr))
+                     CALL zmm('N', 'N', pk(:, :, idir, ik), kp%c(:, r0 + 1:r0 + nr, ik), pmx)
+                     CALL zmm('C', 'N', kp%c(:, l0 + 1:l0 + nl, ik), pmx, mom(1:nl, 1:nr))
+                     DEALLOCATE (pmx)
+                     DO ir = 1, nr
+                        DO il = 1, nl
+                           ia = (ir - 1)*nl + il
+                           hfac(idir, ia) = sgn*SQRT(fourpi/kp%volume)*mom(il, ir)/gaps(ia)
+                        END DO
+                     END DO
+                  END DO
+                  DO ia = 1, ntr
+                     DO idir = 1, 3
+                        head(:, idir) = head(:, idir) + spin*wk*hfac(:, ia)*CONJG(hfac(idir, ia))/gaps(ia)
+                        wings(:, idir) = wings(:, idir) + spin*wk*lt(:, ia)*CONJG(hfac(idir, ia))/gaps(ia)
+                     END DO
+                  END DO
+                  IF (do_occ) CALL zmm('N', 'N', hfac, jrow, ohead, alpha=CMPLX(SQRT(spin*wk), 0.0_dp, KIND=dp), &
+                                       beta=z_one)
+               END IF
+               IF (do_occ) THEN
+                  ! J^H chi0 J and X = sqrt(spin w) L J/gap
+                  CALL igram_add()
+                  CALL zmm('N', 'N', lt, jrow, xaux, alpha=CMPLX(SQRT(spin*wk), 0.0_dp, KIND=dp), beta=z_one)
+               END IF
+               DO ia = 1, ntr
+                  lt(:, ia) = lt(:, ia)*SQRT(spin*wk/gaps(ia))
+               END DO
+               CALL zmm('N', 'C', lt, lt, eps, beta=z_one)
+            END DO
          END DO
          ! k points of this q are shared by the group
          CALL para_env_grp%sum(d)
-         IF (ctrl%screening) CALL para_env_grp%sum(smat)
          CALL zmm('C', 'N', d, d, bare(:, :, iq))
          IF (ctrl%screening) THEN
-            eps(:, :) = 0.5_dp*(smat + CONJG(TRANSPOSE(smat))) + identity(naux)
-            sd(:, :) = d
-            CALL chol_solve(eps, sd)
-            CALL zmm('C', 'N', d, sd, coulomb(:, :, iq))
+            CALL para_env_grp%sum(eps)
+            IF (do_occ) THEN
+               CALL para_env_grp%sum(xaux)
+               CALL para_env_grp%sum(gram)
+               CALL para_env_grp%sum(igram)
+            END IF
+            IF (gamma_here) THEN
+               CALL para_env_grp%sum(head)
+               CALL para_env_grp%sum(wings)
+               IF (do_occ) CALL para_env_grp%sum(ohead)
+            END IF
+            eps(:, :) = 0.5_dp*(eps + CONJG(TRANSPOSE(eps))) + identity(naux)
+            ! right-hand sides [D, X, W] solved with one factorization
+            nsrc = nlo + MERGE(nlo, 0, do_occ) + MERGE(3, 0, gamma_here)
+            ALLOCATE (src(naux, nsrc), sol(naux, nsrc), scr(nsrc, nsrc))
+            src(:, 1:nlo) = d
+            n = nlo
+            IF (do_occ) THEN
+               src(:, n + 1:n + nlo) = xaux
+               n = n + nlo
+            END IF
+            IF (gamma_here) src(:, n + 1:n + 3) = wings
+            sol(:, :) = src
+            CALL chol_solve(eps, sol)
+            CALL zmm('C', 'N', src, sol, scr)
+            coulomb(:, :, iq) = scr(1:nlo, 1:nlo)
+            nmode = 0
+            IF (do_occ) THEN
+               igram(:, :) = igram - scr(nlo + 1:2*nlo, nlo + 1:2*nlo)
+               CALL occupation_kernel(gram, igram, ctrl, tmode, kmat, nmode)
+               IF (nmode > 0) THEN
+                  ALLOCATE (coupling(nlo, nmode), ck(nlo, nmode))
+                  CALL zmm('N', 'N', scr(1:nlo, nlo + 1:2*nlo), tmode(:, 1:nmode), coupling)
+                  CALL zmm('N', 'N', coupling, kmat(1:nmode, 1:nmode), ck)
+                  CALL zmm('N', 'C', ck, coupling, coulomb(:, :, iq), beta=z_one)
+                  DEALLOCATE (coupling, ck)
+               END IF
+            END IF
+            IF (gamma_here) THEN
+               n = nsrc - 3
+               epsm(:, :) = head - scr(n + 1:n + 3, n + 1:n + 3)
+               DO idir = 1, 3
+                  epsm(idir, idir) = epsm(idir, idir) + 1.0_dp
+               END DO
+               IF (do_occ .AND. nmode > 0) THEN
+                  ALLOCATE (coupling(3, nmode), ck(3, nmode))
+                  CALL zmm('N', 'N', ohead - scr(n + 1:n + 3, nlo + 1:2*nlo), tmode(:, 1:nmode), coupling)
+                  CALL zmm('N', 'N', coupling, kmat(1:nmode, 1:nmode), ck)
+                  CALL zmm('N', 'C', ck, coupling, epsm, alpha=(-1.0_dp, 0.0_dp), beta=z_one)
+                  DEALLOCATE (coupling, ck)
+               END IF
+               IF (para_env_grp%mepos == 0) dielectric(:, :) = 0.5_dp*REAL(epsm + TRANSPOSE(epsm), dp)
+            END IF
+            DEALLOCATE (src, sol, scr)
          ELSE
             coulomb(:, :, iq) = bare(:, :, iq)
+            IF (gamma_here .AND. para_env_grp%mepos == 0) dielectric(:, :) = RESHAPE([1.0_dp, 0.0_dp, 0.0_dp, &
+                                                                 0.0_dp, 1.0_dp, 0.0_dp, 0.0_dp, 0.0_dp, 1.0_dp], [3, 3])
          END IF
          bare(:, :, iq) = 0.5_dp*(bare(:, :, iq) + CONJG(TRANSPOSE(bare(:, :, iq))))
          coulomb(:, :, iq) = 0.5_dp*(coulomb(:, :, iq) + CONJG(TRANSPOSE(coulomb(:, :, iq))))
@@ -166,9 +324,104 @@ CONTAINS
       END DO
       CALL para_env%sum(bare)
       CALL para_env%sum(coulomb)
-      DEALLOCATE (minv, vsq, t, smat, eps, d, raw_d, raw_t, lt, sd)
+      IF (PRESENT(dielectric)) CALL para_env%sum(dielectric)
+      DEALLOCATE (minv, vsq, t, eps, d, raw_d, raw_t, lt, gaps, xaux, gram, igram, jrow, wings, ohead, hfac, &
+                  mom, tmode, kmat)
       CALL timestop(handle)
+
+   CONTAINS
+
+! **************************************************************************************************
+!> \brief igram += (J/gap)^H (J/gap) * gap = J^H chi0 J, with jrow = J/gap
+! **************************************************************************************************
+      SUBROUTINE igram_add()
+         COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)  :: jg
+
+         ALLOCATE (jg(ntr, nlo))
+         DO ia = 1, ntr
+            jg(ia, :) = jrow(ia, :)*gaps(ia)
+         END DO
+         CALL zmm('C', 'N', jg, jrow, igram, beta=z_one)
+         DEALLOCATE (jg)
+      END SUBROUTINE igram_add
+
    END SUBROUTINE lrlosc_rpa_coulomb
+
+! **************************************************************************************************
+!> \brief Occupation-mode kernel of lib_lrLOSC: modes T = V_s/sqrt(s) of J^H J with strength s > 1e-3,
+!>        retained weights q = 1 - r(s), H = T^H (J^H chi J) T and K = H^+ - H^+ sqrt(q) H sqrt(q) H^+
+!> \param gram J^H J
+!> \param igram J^H chi J (RPA response in the LO pair space)
+!> \param ctrl ...
+!> \param tmode (nlo, nlo), first nmode columns
+!> \param kmat (nlo, nlo), leading nmode block
+!> \param nmode 0 if nothing is constrained
+! **************************************************************************************************
+   SUBROUTINE occupation_kernel(gram, igram, ctrl, tmode, kmat, nmode)
+      COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(IN)      :: gram, igram
+      TYPE(lrlosc_control_type), INTENT(IN)              :: ctrl
+      COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(OUT)     :: tmode, kmat
+      INTEGER, INTENT(OUT)                               :: nmode
+
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: h, hp, u, v, wq
+      INTEGER                                            :: j, nlo
+      REAL(KIND=dp)                                      :: r, sj, tol
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: q, s, w
+
+      nlo = SIZE(gram, 1)
+      ALLOCATE (v(nlo, nlo), s(nlo), q(nlo))
+      v(:, :) = gram
+      CALL herm_eig(v, s)
+      IF (s(1) < -1.0E-7_dp .OR. s(nlo) > 1.0_dp + 1.0E-7_dp) &
+         CPABORT("lrLOSC2: occupation strengths fall outside [0, 1]")
+      tmode = z_zero
+      kmat = z_zero
+      nmode = 0
+      DO j = 1, nlo
+         IF (s(j) <= 1.0E-3_dp) CYCLE
+         nmode = nmode + 1
+         tmode(:, nmode) = v(:, j)/SQRT(s(j))
+         sj = MIN(MAX(s(j), 0.0_dp), 1.0_dp)
+         IF (ctrl%degen_response == lrlosc_degen_smoothstep) THEN
+            IF (sj > 0.5_dp) THEN
+               r = 1.0_dp - smoothstep(1.0_dp - sj)
+            ELSE
+               r = smoothstep(sj)
+            END IF
+         ELSE
+            r = sj
+         END IF
+         q(nmode) = 1.0_dp - r**ctrl%degen_power
+      END DO
+      IF (nmode == 0) RETURN
+      IF (ALL(q(1:nmode) == 1.0_dp)) THEN
+         nmode = 0
+         RETURN
+      END IF
+      ALLOCATE (h(nmode, nmode), hp(nmode, nmode), u(nmode, nmode), wq(nmode, nmode), w(nmode))
+      CALL zmm('C', 'N', tmode(:, 1:nmode), MATMUL(igram, tmode(:, 1:nmode)), h)
+      h(:, :) = 0.5_dp*(h + CONJG(TRANSPOSE(h)))
+      u(:, :) = h
+      CALL herm_eig(u, w)
+      tol = 100.0_dp*EPSILON(1.0_dp)*REAL(MAX(1, nmode), dp)*MAX(1.0_dp, MAXVAL(ABS(w)))
+      hp = z_zero
+      DO j = 1, nmode
+         IF (ABS(w(j)) > tol) hp = hp + MATMUL(u(:, j:j), CONJG(TRANSPOSE(u(:, j:j))))/w(j)
+      END DO
+      DO j = 1, nmode
+         wq(:, j) = SQRT(q(1:nmode))*h(:, j)*SQRT(q(j))
+      END DO
+      kmat(1:nmode, 1:nmode) = hp - MATMUL(hp, MATMUL(wq, hp))
+      kmat(1:nmode, 1:nmode) = 0.5_dp*(kmat(1:nmode, 1:nmode) + CONJG(TRANSPOSE(kmat(1:nmode, 1:nmode))))
+      DEALLOCATE (h, hp, u, wq, w)
+   CONTAINS
+      PURE FUNCTION smoothstep(x) RESULT(y)
+         REAL(KIND=dp), INTENT(IN)                       :: x
+         REAL(KIND=dp)                                   :: y
+
+         y = x*x*x*(10.0_dp + x*(-15.0_dp + 6.0_dp*x))
+      END FUNCTION smoothstep
+   END SUBROUTINE occupation_kernel
 
 ! **************************************************************************************************
 !> \brief Orbital charges z_i = (1/Nk) sum_k C_lo^H S C_lo
@@ -336,7 +589,7 @@ CONTAINS
       kappa%head_bare = 0.0_dp
       kappa%head_screened = 0.0_dp
       IF (ctrl%coulomb_head == lrlosc_head_gb) THEN
-         CALL lrlosc_madelung(kp, ctrl%dielectric, kappa%head_bare, kappa%head_screened)
+         CALL lrlosc_madelung(kp, kappa%dielectric, kappa%head_bare, kappa%head_screened)
          DO ir = 1, nk
             DO j = 1, nlo
                DO i = 1, nlo

@@ -37,6 +37,11 @@ MODULE lrlosc_types
                                  lrlosc_head_gb = 1
    INTEGER, PARAMETER, PUBLIC :: lrlosc_metric_shortrange = 1, &
                                  lrlosc_metric_overlap = 2
+   INTEGER, PARAMETER, PUBLIC :: lrlosc_diel_input = 0, &
+                                 lrlosc_diel_parent_rpa = 1
+   INTEGER, PARAMETER, PUBLIC :: lrlosc_degen_none = 0, &
+                                 lrlosc_degen_power = 1, &
+                                 lrlosc_degen_smoothstep = 2
    INTEGER, PARAMETER, PUBLIC :: lrlosc_xc_grid_auto = 0, &
                                  lrlosc_xc_grid_pw = 1, &
                                  lrlosc_xc_grid_atomic = 2
@@ -62,6 +67,11 @@ MODULE lrlosc_types
       LOGICAL                                     :: screening = .TRUE.
       INTEGER                                     :: coulomb_head = lrlosc_head_gb
       REAL(KIND=dp), DIMENSION(3, 3)              :: dielectric = 0.0_dp
+      ! DIELECTRIC PARENT_RPA: macroscopic RPA dielectric of the current response energies
+      INTEGER                                     :: dielectric_mode = lrlosc_diel_input
+      ! occupation-constrained response (lib_lrLOSC degenerateResponse)
+      INTEGER                                     :: degen_response = lrlosc_degen_none
+      REAL(KIND=dp)                               :: degen_power = 1.0_dp
       INTEGER                                     :: ri_metric = lrlosc_metric_shortrange
       REAL(KIND=dp)                               :: ri_omega = 0.2_dp
       REAL(KIND=dp)                               :: eps_ri_metric = 1.0E-10_dp
@@ -131,6 +141,8 @@ MODULE lrlosc_types
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :) :: bare_q, coulomb_q, xc_q, kappa_q
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)    :: kappa_r
       REAL(KIND=dp)                               :: head_bare = 0.0_dp, head_screened = 0.0_dp
+      ! dielectric tensor of the Gygi-Baldereschi head (input or parent RPA)
+      REAL(KIND=dp), DIMENSION(3, 3)              :: dielectric = 0.0_dp
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)    :: charges
    END TYPE lrlosc_kappa_type
 

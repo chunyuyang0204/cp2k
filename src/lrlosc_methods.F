@@ -34,12 +34,13 @@ MODULE lrlosc_methods
    USE lrlosc_integrals,                ONLY: lrlosc_basis_init,&
                                               lrlosc_basis_release,&
                                               lrlosc_basis_type,&
-                                              lrlosc_build_3c,&
+                                              lrlosc_build_3c_mo,&
                                               lrlosc_coulomb_q,&
                                               lrlosc_lattice_2c,&
                                               lrlosc_metric_operator,&
                                               lrlosc_op_dx,&
-                                              lrlosc_op_overlap
+                                              lrlosc_op_overlap,&
+                                              lrlosc_rotate_3c_mo
    USE lrlosc_kp_data,                  ONLY: lrlosc_collect_kp_data,&
                                               lrlosc_mesh_index
    USE lrlosc_linalg,                   ONLY: herm_eig,&
@@ -90,14 +91,14 @@ CONTAINS
       CHARACTER(len=*), PARAMETER                        :: routineN = 'lrlosc_post_scf'
 
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: iao, m_q, smin, som, sorb, v_q
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :, :) :: b3c
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :) :: dlo, tov
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: q_list, qneg
       INTEGER                                            :: handle, i, iat, ik, n, nocc, unit_nr
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: iao_atom
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: umo, vk
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :) :: pk
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: hfull, tmpv
-      LOGICAL                                            :: macro_ok
+      LOGICAL                                            :: macro_ok, mo_stale
       REAL(KIND=dp)                                      :: deig, e_tmp, gap_full
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: eps_macro
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: wfull
@@ -221,19 +222,23 @@ CONTAINS
          ALLOCATE (m_q(ri%nbf, ri%nbf, kp%nk), v_q(ri%nbf, ri%nbf, kp%nk))
          CALL lrlosc_coulomb_q(qs_env, kp, ri, ctrl%ri_metric == lrlosc_metric_overlap, ctrl%ri_omega, &
                                ctrl%eps_integral, m_q, v_q)
-         ! pair projections B(k, k+q) only for the q points of this rank's q group
-         CALL setup_q_groups(kp, ctrl, 16.0_dp*REAL(kp%nao, dp)**2*REAL(ri%nbf, dp)*REAL(kp%nk, dp), &
+         ! pair projections of (k, k+q), compressed to occ -> vir and LO pair densities, only for the
+         ! q points of this rank's q group
+         CALL setup_q_groups(kp, ctrl, 16.0_dp*REAL(ri%nbf, dp)*REAL(kp%nk, dp)* &
+                             REAL(kp%nocc*(kp%nmo - kp%nocc) + lo%nlo, dp), &
                              para_env, q_list, qneg, para_env_grp, unit_nr)
-         ALLOCATE (b3c(kp%nao, kp%nao, ri%nbf, kp%nk, MAX(SIZE(q_list), 1)))
+         ALLOCATE (tov(kp%nocc*(kp%nmo - kp%nocc), ri%nbf, kp%nk, SIZE(q_list)), &
+                   dlo(lo%nlo, ri%nbf, kp%nk, SIZE(q_list)))
          CALL lrlosc_metric_operator(ctrl%ri_metric == lrlosc_metric_overlap, ctrl%ri_omega, &
                                      ctrl%eps_integral, op, op_range)
-         CALL lrlosc_build_3c(qs_env, kp, ri, orb, op, op_range, q_list, qneg, para_env_grp, b3c)
+         CALL lrlosc_build_3c_mo(kp, ri, orb, op, op_range, q_list, para_env_grp, kp%c, lo%nlo, lo%c_lo, tov, dlo)
+         mo_stale = .FALSE.
          ALLOCATE (kappa%bare_q(lo%nlo, lo%nlo, kp%nk), kappa%coulomb_q(lo%nlo, lo%nlo, kp%nk), &
                    kappa%xc_q(lo%nlo, lo%nlo, kp%nk))
          kappa%xc_q = z_zero
          IF (ctrl%scf_mode < 2) THEN
             CALL curvature(.TRUE.)
-            DEALLOCATE (b3c, m_q, v_q, q_list, qneg)
+            DEALLOCATE (tov, dlo, m_q, v_q, q_list, qneg)
             CALL mp_para_env_release(para_env_grp)
             CALL lrlosc_basis_release(ri)
          END IF
@@ -276,6 +281,8 @@ CONTAINS
                                        inner_ok, unit_nr)
             END IF
             converged = converged .AND. inner_ok
+            ! new orbitals: the compressed projections are rebuilt before the next curvature
+            mo_stale = .TRUE.
             de = e_final - e_prev
             e_prev = e_final
             ! the energy alone can be stationary while the curvature still changes (separate LOs keep the
@@ -294,8 +301,8 @@ CONTAINS
          END IF
          deps(:, :) = kp%eps - eps_par
       END SELECT
-      IF (ALLOCATED(b3c)) THEN
-         DEALLOCATE (b3c, m_q, v_q, q_list, qneg)
+      IF (ALLOCATED(tov)) THEN
+         DEALLOCATE (tov, dlo, m_q, v_q, q_list, qneg)
          CALL mp_para_env_release(para_env_grp)
          CALL lrlosc_basis_release(ri)
       END IF
@@ -374,13 +381,19 @@ CONTAINS
 
          REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: xc_charges
 
+         IF (mo_stale) THEN
+            IF (unit_nr > 0) WRITE (unit_nr, '(T3,A)') "LRLOSC| three-centre projections rebuilt for the new orbitals"
+            CALL lrlosc_build_3c_mo(kp, ri, orb, op, op_range, q_list, para_env_grp, kp%c, lo%nlo, lo%c_lo, &
+                                    tov, dlo)
+            mo_stale = .FALSE.
+         END IF
          IF (ctrl%dielectric_mode == lrlosc_diel_parent_rpa) THEN
-            CALL lrlosc_rpa_coulomb(kp, ctrl, lo%c_lo, lo%lo2co, b3c, q_list, m_q, v_q, kappa%bare_q, &
+            CALL lrlosc_rpa_coulomb(kp, ctrl, lo%c_lo, lo%lo2co, tov, dlo, q_list, qneg, m_q, v_q, kappa%bare_q, &
                                     kappa%coulomb_q, para_env, para_env_grp, pk=pk, dielectric=kappa%dielectric)
             IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,/,(T3,A,T29,3F17.10))') &
                "LRLOSC| parent-RPA macroscopic dielectric", ("LRLOSC|", kappa%dielectric(i, :), i=1, 3)
          ELSE
-            CALL lrlosc_rpa_coulomb(kp, ctrl, lo%c_lo, lo%lo2co, b3c, q_list, m_q, v_q, kappa%bare_q, &
+            CALL lrlosc_rpa_coulomb(kp, ctrl, lo%c_lo, lo%lo2co, tov, dlo, q_list, qneg, m_q, v_q, kappa%bare_q, &
                                     kappa%coulomb_q, para_env, para_env_grp)
             kappa%dielectric(:, :) = ctrl%dielectric
          END IF
@@ -447,6 +460,8 @@ CONTAINS
                CALL zmm('N', 'N', lo%lo2co(:, :, jk), umo(:, :, jk), tmp(1:lo%nlo, :))
                lo%lo2co(:, :, jk) = tmp(1:lo%nlo, :)
             END DO
+            ! the compressed projections follow the MO gauge
+            IF (ALLOCATED(tov)) CALL lrlosc_rotate_3c_mo(kp, umo, q_list, SIZE(tov, 2), tov)
             eps_resp(:, :) = eps_dfa + deps
             dmax = MAXVAL(ABS(eps_resp - kp%eps))
             kp%eps(:, :) = eps_resp
@@ -465,11 +480,12 @@ CONTAINS
 
 ! **************************************************************************************************
 !> \brief Distribute the q points over groups of ranks. Every group owns whole {q, -q} classes, so
-!>        that the mu <-> nu completion of B(k,k+q) and B(k+q,k) stays inside the group. The number
-!>        of groups is the smallest one whose largest share of B fits into MAX_MEMORY (or the input).
+!>        that the reversed transitions at q (the adjoints of the forward ones at -q) stay inside the
+!>        group. The number of groups is the smallest one whose largest share of the compressed
+!>        projections fits into MAX_MEMORY (or the input).
 !> \param kp ...
 !> \param ctrl ...
-!> \param bytes_per_q memory of B(k, k+q) for all k
+!> \param bytes_per_q memory of the projections of (k, k+q) for all k
 !> \param para_env ...
 !> \param q_list q points of this rank's group
 !> \param qneg index of -q for every q
@@ -541,7 +557,7 @@ CONTAINS
       CALL para_env_grp%from_split(para_env, color)
       IF (unit_nr > 0) THEN
          WRITE (unit_nr, '(T3,A,T60,I7)') "LRLOSC| q groups for the three-centre projections", ngroup
-         WRITE (unit_nr, '(T3,A,T56,F25.3)') "LRLOSC| memory of B per rank [MB]", &
+         WRITE (unit_nr, '(T3,A,T56,F25.3)') "LRLOSC| memory of the 3c projections per rank [MB]", &
             REAL(MAXVAL(gload), dp)*bytes_per_q/1.0E6_dp
       END IF
       DEALLOCATE (class_of, csize, owner, gload)

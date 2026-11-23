@@ -71,8 +71,10 @@ CONTAINS
 !> \param ctrl ...
 !> \param c_lo (nao, nlo, nk)
 !> \param lo2co (nlo, nmo, nk) = C_lo^H S C, used by the occupation constraint
-!> \param b3c (nao, nao, naux, nk, iq) = (P|op| phi*_k,mu phi_k+q,nu) for q = q_list(iq)
-!> \param q_list q points owned by this rank's q group
+!> \param tov (nocc*nvir, naux, nk, iq) occupied(k) -> virtual(k+q) projections for q = q_list(iq)
+!> \param dlo (nlo, naux, nk, iq) LO pair-density projections
+!> \param q_list q points owned by this rank's q group (closed under q -> -q)
+!> \param qneg index of -q for every q
 !> \param m_q RI metric (naux, naux, nq)
 !> \param v_q Coulomb (naux, naux, nq)
 !> \param bare ...
@@ -82,14 +84,14 @@ CONTAINS
 !> \param pk momentum -i d/dx (nao, nao, 3, nk); with dielectric, requests the parent-RPA tensor
 !> \param dielectric (3, 3) macroscopic dielectric, replicated on exit
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_rpa_coulomb(kp, ctrl, c_lo, lo2co, b3c, q_list, m_q, v_q, bare, coulomb, para_env, &
-                                 para_env_grp, pk, dielectric)
+   SUBROUTINE lrlosc_rpa_coulomb(kp, ctrl, c_lo, lo2co, tov, dlo, q_list, qneg, m_q, v_q, bare, coulomb, &
+                                 para_env, para_env_grp, pk, dielectric)
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_control_type), INTENT(IN)              :: ctrl
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: c_lo, lo2co
-      COMPLEX(KIND=dp), DIMENSION(:, :, :, :, :), &
-         INTENT(IN)                                      :: b3c
-      INTEGER, DIMENSION(:), INTENT(IN)                  :: q_list
+      COMPLEX(KIND=dp), DIMENSION(:, :, :, :), &
+         INTENT(IN)                                      :: tov, dlo
+      INTEGER, DIMENSION(:), INTENT(IN)                  :: q_list, qneg
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: m_q, v_q
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)  :: bare, coulomb
       TYPE(mp_para_env_type), POINTER                    :: para_env, para_env_grp
@@ -102,11 +104,11 @@ CONTAINS
 
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: ck, coupling, d, eps, gram, hfac, igram, jrow, &
                                                             kmat, lt, minv, mom, ohead, pmx, raw_d, raw_t, &
-                                                            scr, sol, src, t, tmode, vsq, wings, x, &
-                                                            xaux, y
+                                                            scr, sol, src, t, tmode, vsq, wings, xaux
       COMPLEX(KIND=dp), DIMENSION(3, 3)                  :: head, epsm
-      INTEGER :: handle, i, ia, idir, ik, ikq, il, iori, ip, iq, iql, ir, l0, n, naux, nao, nd_m, &
+      INTEGER :: handle, i, ia, idir, ik, ikq, il, iori, ip, iq, iql, iqn, ir, l0, n, naux, nao, nd_m, &
          nd_v, nk, nl, nlo, nmode, nocc, nori, nr, nsrc, ntr, nvir, r0
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: qloc
       LOGICAL                                            :: do_occ, do_opt, gamma_here, rev
       REAL(KIND=dp)                                      :: sgn, spin, wk
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: gaps
@@ -130,6 +132,11 @@ CONTAINS
                 hfac(3, ntr), mom(MAX(nocc, nvir), MAX(nocc, nvir)), tmode(nlo, nlo), kmat(nlo, nlo))
       bare = z_zero
       coulomb = z_zero
+      ALLOCATE (qloc(nk))
+      qloc = 0
+      DO iql = 1, SIZE(q_list)
+         qloc(q_list(iql)) = iql
+      END DO
       DO iql = 1, SIZE(q_list)
          iq = q_list(iql)
          gamma_here = do_opt .AND. iq == kp%gamma_q
@@ -165,30 +172,28 @@ CONTAINS
                   r0 = nocc
                   nr = nvir
                END IF
-               ! raw projections of the LO pair densities and of the transitions
-!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(DYNAMIC) &
-!$OMP SHARED(naux, nao, b3c, c_lo, kp, ik, ikq, iql, nlo, ctrl, raw_d, raw_t, rev, l0, nl, r0, nr) &
-!$OMP PRIVATE(ip, i, il, x, y)
-               DO ip = 1, naux
-                  IF (.NOT. ALLOCATED(x)) ALLOCATE (x(nao, MAX(nlo, kp%nmo)), y(MAX(nlo, kp%nmo), MAX(nlo, kp%nmo)))
+               ! raw projections of the LO pair densities and of the transitions; the reversed
+               ! orientation vir(k) -> occ(k+q) is the adjoint of occ(k+q) -> vir(k) at -q
+               IF (.NOT. rev) raw_d(:, :) = TRANSPOSE(dlo(:, :, ik, iql))
+               IF (ctrl%screening) THEN
                   IF (.NOT. rev) THEN
-                     CALL zmm('N', 'N', b3c(:, :, ip, ik, iql), c_lo(:, :, ikq), x(:, 1:nlo))
-                     CALL zmm('C', 'N', c_lo(:, :, ik), x(:, 1:nlo), y(1:nlo, 1:nlo))
-                     DO i = 1, nlo
-                        raw_d(ip, i) = y(i, i)
-                     END DO
-                  END IF
-                  IF (ctrl%screening) THEN
-                     CALL zmm('N', 'N', b3c(:, :, ip, ik, iql), kp%c(:, r0 + 1:r0 + nr, ikq), x(:, 1:nr))
-                     CALL zmm('C', 'N', kp%c(:, l0 + 1:l0 + nl, ik), x(:, 1:nr), y(1:nl, 1:nr))
-                     DO i = 1, nr
-                        DO il = 1, nl
-                           raw_t(ip, (i - 1)*nl + il) = y(il, i)
+                     raw_t(:, :) = TRANSPOSE(tov(:, :, ik, iql))
+                  ELSE
+                     iqn = qloc(qneg(iq))
+                     CPASSERT(iqn > 0)
+                     CPASSERT(kp%kpq(ikq, qneg(iq)) == ik)
+!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(STATIC) SHARED(naux, nocc, nvir, raw_t, tov, ikq, iqn) &
+!$OMP PRIVATE(ip, i, il)
+                     DO ip = 1, naux
+                        DO i = 1, nocc
+                           DO il = 1, nvir
+                              raw_t(ip, (i - 1)*nvir + il) = CONJG(tov((il - 1)*nocc + i, ip, ikq, iqn))
+                           END DO
                         END DO
                      END DO
-                  END IF
-               END DO
 !$OMP END PARALLEL DO
+                  END IF
+               END IF
                IF (.NOT. rev) CALL zmm('N', 'N', t, raw_d, d, alpha=CMPLX(wk, 0.0_dp, KIND=dp), beta=z_one)
                IF (.NOT. ctrl%screening) CYCLE
                CALL zmm('N', 'N', t, raw_t, lt)
@@ -326,7 +331,7 @@ CONTAINS
       CALL para_env%sum(coulomb)
       IF (PRESENT(dielectric)) CALL para_env%sum(dielectric)
       DEALLOCATE (minv, vsq, t, eps, d, raw_d, raw_t, lt, gaps, xaux, gram, igram, jrow, wings, ohead, hfac, &
-                  mom, tmode, kmat)
+                  mom, tmode, kmat, qloc)
       CALL timestop(handle)
 
    CONTAINS

@@ -388,6 +388,7 @@ list(
   lrlosc_methods.F
   lrlosc_types.F
   lrlosc_scf.F
+  lrlosc_store.F
   lrlosc_xc.F
   ls_matrix_exp.F
   manybody_eam.F

@@ -242,17 +242,31 @@ CONTAINS
       CALL keyword_release(keyword)
 
       CALL keyword_create(keyword, __LOCATION__, name="MAX_MEMORY", &
-                          description="Memory per MPI rank for the three-centre pair projections [MB]. "// &
-                          "With NUM_Q_GROUPS 0, the ranks are split into the smallest number of q groups "// &
-                          "that fits; every group recomputes the three-centre integrals for its q points.", &
+                          description="Memory per MPI rank for one slab of the three-centre pair projections "// &
+                          "while they are built [MB]; the auxiliary basis is processed in slabs of whole atoms. "// &
+                          "The stored records themselves are distributed over the ranks (or kept in STORE_DIR).", &
                           usage="MAX_MEMORY 2000", default_r_val=2000.0_dp)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
-      CALL keyword_create(keyword, __LOCATION__, name="NUM_Q_GROUPS", &
-                          description="Number of q groups distributing the three-centre projections "// &
-                          "(0: automatic from MAX_MEMORY).", &
-                          usage="NUM_Q_GROUPS 2", default_i_val=0)
+      CALL keyword_create(keyword, __LOCATION__, name="STORE_DIR", &
+                          description="Existing directory for the compressed three-centre records, one file "// &
+                          "per MPI rank, deleted at the end. Empty: keep them in memory.", &
+                          usage="STORE_DIR /work/user/job", default_c_val="")
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="TIME_REVERSAL", &
+                          description="Use the time-reversal gauge C(-k) = C(k)^* and store one record per "// &
+                          "time-reversal pair of k pairs (a real one where the pair is its own partner).", &
+                          usage="TIME_REVERSAL F", default_l_val=.TRUE., lone_keyword_l_val=.TRUE.)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="EIGENVALUE_FILE", &
+                          description="Write the parent, first-order corrected and (SCF 0/2/3) full-H corrected "// &
+                          "eigenvalues of every band and k point [eV] to this file, e.g. for densities of states.", &
+                          usage="EIGENVALUE_FILE bands.dat", default_c_val="")
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 

@@ -79,7 +79,10 @@ MODULE lrlosc_types
       REAL(KIND=dp)                               :: eps_integral = 1.0E-12_dp
       ! memory per rank for the three-centre projections [MB] and the number of q groups (0 = auto)
       REAL(KIND=dp)                               :: max_memory = 2000.0_dp
-      INTEGER                                     :: num_q_groups = 0
+      ! time-reversal storage of the 3c records, their directory ("" = memory), DOS eigenvalue file
+      LOGICAL                                     :: time_reversal = .TRUE.
+      CHARACTER(LEN=default_path_length)          :: store_dir = ""
+      CHARACTER(LEN=default_path_length)          :: eig_file = ""
       ! quadrature of the XC curvature
       INTEGER                                     :: xc_grid = lrlosc_xc_grid_auto
       INTEGER                                     :: xc_nrad = 150, xc_nang = 590

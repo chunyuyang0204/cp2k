@@ -34,13 +34,12 @@ MODULE lrlosc_methods
    USE lrlosc_integrals,                ONLY: lrlosc_basis_init,&
                                               lrlosc_basis_release,&
                                               lrlosc_basis_type,&
-                                              lrlosc_build_3c_mo,&
                                               lrlosc_coulomb_q,&
                                               lrlosc_lattice_2c,&
                                               lrlosc_metric_operator,&
                                               lrlosc_op_dx,&
                                               lrlosc_op_overlap,&
-                                              lrlosc_rotate_3c_mo
+                                              lrlosc_store_build
    USE lrlosc_kp_data,                  ONLY: lrlosc_collect_kp_data,&
                                               lrlosc_mesh_index
    USE lrlosc_linalg,                   ONLY: herm_eig,&
@@ -57,8 +56,13 @@ MODULE lrlosc_methods
    USE lrlosc_scf,                      ONLY: lrlosc_density_scf
    USE lrlosc_xc,                       ONLY: lrlosc_xc_curvature
    USE integral_library_types,          ONLY: coulomb_operator_type
-   USE message_passing,                 ONLY: mp_para_env_release,&
-                                              mp_para_env_type
+   USE lrlosc_store,                    ONLY: lrlosc_store_add_gauge,&
+                                              lrlosc_store_init,&
+                                              lrlosc_store_release,&
+                                              lrlosc_store_reset_gauge,&
+                                              lrlosc_store_type,&
+                                              lrlosc_tr_gauge
+   USE message_passing,                 ONLY: mp_para_env_type
    USE physcon,                         ONLY: evolt
    USE external_potential_types,        ONLY: gth_potential_type,&
                                               sgp_potential_type
@@ -91,14 +95,13 @@ CONTAINS
       CHARACTER(len=*), PARAMETER                        :: routineN = 'lrlosc_post_scf'
 
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: iao, m_q, smin, som, sorb, v_q
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :) :: dlo, tov
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: q_list, qneg
-      INTEGER                                            :: handle, i, iat, ik, n, nocc, unit_nr
+      INTEGER                                            :: handle, i, iat, ik, iunit, n, nocc, unit_nr
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: iao_atom
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: umo, vk
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :) :: pk
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: hfull, tmpv
-      LOGICAL                                            :: macro_ok, mo_stale
+      LOGICAL                                            :: have_store, macro_ok, mo_stale
+      TYPE(lrlosc_store_type)                            :: store
       REAL(KIND=dp)                                      :: deig, e_tmp, gap_full
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: eps_macro
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: wfull
@@ -119,11 +122,11 @@ CONTAINS
       TYPE(lrlosc_kappa_type)                            :: kappa
       TYPE(lrlosc_kp_type)                               :: kp
       TYPE(lrlosc_lo_type)                               :: lo
-      TYPE(mp_para_env_type), POINTER                    :: para_env, para_env_grp
+      TYPE(mp_para_env_type), POINTER                    :: para_env
       TYPE(dft_control_type), POINTER                    :: dft_control
 
       CALL timeset(routineN, handle)
-      NULLIFY (para_env_grp)
+      have_store = .FALSE.
       logger => cp_get_default_logger()
       unit_nr = cp_logger_get_default_io_unit(logger)
       CALL get_qs_env(qs_env, para_env=para_env)
@@ -222,24 +225,18 @@ CONTAINS
          ALLOCATE (m_q(ri%nbf, ri%nbf, kp%nk), v_q(ri%nbf, ri%nbf, kp%nk))
          CALL lrlosc_coulomb_q(qs_env, kp, ri, ctrl%ri_metric == lrlosc_metric_overlap, ctrl%ri_omega, &
                                ctrl%eps_integral, m_q, v_q)
-         ! pair projections of (k, k+q), compressed to occ -> vir and LO pair densities, only for the
-         ! q points of this rank's q group
-         CALL setup_q_groups(kp, ctrl, 16.0_dp*REAL(ri%nbf, dp)*REAL(kp%nk, dp)* &
-                             REAL(kp%nocc*(kp%nmo - kp%nocc) + lo%nlo, dp), &
-                             para_env, q_list, qneg, para_env_grp, unit_nr)
-         ALLOCATE (tov(kp%nocc*(kp%nmo - kp%nocc), ri%nbf, kp%nk, SIZE(q_list)), &
-                   dlo(lo%nlo, ri%nbf, kp%nk, SIZE(q_list)))
+         ! compressed pair projections (occ -> vir and LO pair densities) of every k pair, distributed
          CALL lrlosc_metric_operator(ctrl%ri_metric == lrlosc_metric_overlap, ctrl%ri_omega, &
                                      ctrl%eps_integral, op, op_range)
-         CALL lrlosc_build_3c_mo(kp, ri, orb, op, op_range, q_list, para_env_grp, kp%c, lo%nlo, lo%c_lo, tov, dlo)
-         mo_stale = .FALSE.
+         CALL prepare_store()
          ALLOCATE (kappa%bare_q(lo%nlo, lo%nlo, kp%nk), kappa%coulomb_q(lo%nlo, lo%nlo, kp%nk), &
                    kappa%xc_q(lo%nlo, lo%nlo, kp%nk))
          kappa%xc_q = z_zero
          IF (ctrl%scf_mode < 2) THEN
             CALL curvature(.TRUE.)
-            DEALLOCATE (tov, dlo, m_q, v_q, q_list, qneg)
-            CALL mp_para_env_release(para_env_grp)
+            DEALLOCATE (m_q, v_q)
+            CALL lrlosc_store_release(store)
+            have_store = .FALSE.
             CALL lrlosc_basis_release(ri)
          END IF
       END IF
@@ -301,9 +298,10 @@ CONTAINS
          END IF
          deps(:, :) = kp%eps - eps_par
       END SELECT
-      IF (ALLOCATED(tov)) THEN
-         DEALLOCATE (tov, dlo, m_q, v_q, q_list, qneg)
-         CALL mp_para_env_release(para_env_grp)
+      IF (have_store) THEN
+         DEALLOCATE (m_q, v_q)
+         CALL lrlosc_store_release(store)
+         have_store = .FALSE.
          CALL lrlosc_basis_release(ri)
       END IF
       IF (LEN_TRIM(ctrl%kappa_file_write) > 0) CALL write_kappa_file(ctrl%kappa_file_write, kp, kappa%kappa_r, &
@@ -323,8 +321,28 @@ CONTAINS
             CALL herm_eig(hfull, wfull(:, ik))
          END DO
          gap_full = MINVAL(wfull(kp%nocc + 1, :)) - MAXVAL(wfull(kp%nocc, :))
-         DEALLOCATE (hfull, tmpv, wfull)
+         DEALLOCATE (hfull, tmpv)
       END IF
+      ! all bands for densities of states: parent, first order (SCF 1/4/5: self-consistent), full H
+      IF (LEN_TRIM(ctrl%eig_file) > 0 .AND. para_env%is_source()) THEN
+         OPEN (NEWUNIT=iunit, FILE=TRIM(ctrl%eig_file), STATUS="REPLACE", ACTION="WRITE")
+         WRITE (iunit, '(A,I3,A,I6,A,I6,A,I6)') "# lrLOSC2 eigenvalues [eV]; SCF", ctrl%scf_mode, "  nk", kp%nk, &
+            "  nmo", kp%nmo, "  nocc", kp%nocc
+         WRITE (iunit, '(A)') "# ik  kx ky kz (scaled)  weight  band  eps_parent  eps_first_order  eps_full_H"
+         DO ik = 1, kp%nk
+            DO n = 1, kp%nmo
+               IF (ALLOCATED(wfull)) THEN
+                  e_tmp = wfull(n, ik)
+               ELSE
+                  e_tmp = eps_par(n, ik) + deps(n, ik)
+               END IF
+               WRITE (iunit, '(I5,3F11.6,F11.8,I7,3F18.10)') ik, kp%xkp(:, ik), kp%wkp(ik), n, &
+                  eps_par(n, ik)*evolt, (eps_par(n, ik) + deps(n, ik))*evolt, e_tmp*evolt
+            END DO
+         END DO
+         CLOSE (iunit)
+      END IF
+      IF (ALLOCATED(wfull)) DEALLOCATE (wfull)
       IF (unit_nr > 0) THEN
          nocc = kp%nocc
          vbm = MAXVAL(eps_par(nocc, :))
@@ -373,6 +391,28 @@ CONTAINS
    CONTAINS
 
 ! **************************************************************************************************
+!> \brief Time-reversal gauge of the current MOs, then the compressed three-centre records for them
+! **************************************************************************************************
+      SUBROUTINE prepare_store()
+         LOGICAL                                         :: tr_ok
+         REAL(KIND=dp)                                   :: tr_dev
+
+         tr_ok = .FALSE.
+         tr_dev = 0.0_dp
+         IF (ctrl%time_reversal) CALL lrlosc_tr_gauge(kp, lo%lo2co, tr_ok, tr_dev)
+         IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,T60,L7,ES14.4)') &
+            "LRLOSC| time-reversal MO gauge applied, deviation", tr_ok, tr_dev
+         IF (.NOT. have_store .OR. (store%tr .NEQV. tr_ok)) THEN
+            CALL lrlosc_store_init(store, kp, ri%nbf, lo%nlo, tr_ok, ctrl%store_dir, para_env, unit_nr)
+            have_store = .TRUE.
+         END IF
+         CALL lrlosc_store_build(store, kp, ri, orb, op, op_range, para_env, kp%c, lo%nlo, lo%c_lo, &
+                                 ctrl%max_memory, unit_nr)
+         CALL lrlosc_store_reset_gauge(store)
+         mo_stale = .FALSE.
+      END SUBROUTINE prepare_store
+
+! **************************************************************************************************
 !> \brief kappa from the current kp%c (and lo%lo2co), with kp%eps as response energies
 !> \param do_xc recompute the XC curvature (density changed)
 ! **************************************************************************************************
@@ -383,18 +423,16 @@ CONTAINS
 
          IF (mo_stale) THEN
             IF (unit_nr > 0) WRITE (unit_nr, '(T3,A)') "LRLOSC| three-centre projections rebuilt for the new orbitals"
-            CALL lrlosc_build_3c_mo(kp, ri, orb, op, op_range, q_list, para_env_grp, kp%c, lo%nlo, lo%c_lo, &
-                                    tov, dlo)
-            mo_stale = .FALSE.
+            CALL prepare_store()
          END IF
          IF (ctrl%dielectric_mode == lrlosc_diel_parent_rpa) THEN
-            CALL lrlosc_rpa_coulomb(kp, ctrl, lo%c_lo, lo%lo2co, tov, dlo, q_list, qneg, m_q, v_q, kappa%bare_q, &
-                                    kappa%coulomb_q, para_env, para_env_grp, pk=pk, dielectric=kappa%dielectric)
+            CALL lrlosc_rpa_coulomb(kp, ctrl, lo%c_lo, lo%lo2co, store, m_q, v_q, kappa%bare_q, &
+                                    kappa%coulomb_q, para_env, pk=pk, dielectric=kappa%dielectric)
             IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,/,(T3,A,T29,3F17.10))') &
                "LRLOSC| parent-RPA macroscopic dielectric", ("LRLOSC|", kappa%dielectric(i, :), i=1, 3)
          ELSE
-            CALL lrlosc_rpa_coulomb(kp, ctrl, lo%c_lo, lo%lo2co, tov, dlo, q_list, qneg, m_q, v_q, kappa%bare_q, &
-                                    kappa%coulomb_q, para_env, para_env_grp)
+            CALL lrlosc_rpa_coulomb(kp, ctrl, lo%c_lo, lo%lo2co, store, m_q, v_q, kappa%bare_q, &
+                                    kappa%coulomb_q, para_env)
             kappa%dielectric(:, :) = ctrl%dielectric
          END IF
          IF (do_xc .AND. ctrl%include_xc) THEN
@@ -461,7 +499,7 @@ CONTAINS
                lo%lo2co(:, :, jk) = tmp(1:lo%nlo, :)
             END DO
             ! the compressed projections follow the MO gauge
-            IF (ALLOCATED(tov)) CALL lrlosc_rotate_3c_mo(kp, umo, q_list, SIZE(tov, 2), tov)
+            IF (have_store) CALL lrlosc_store_add_gauge(store, umo)
             eps_resp(:, :) = eps_dfa + deps
             dmax = MAXVAL(ABS(eps_resp - kp%eps))
             kp%eps(:, :) = eps_resp
@@ -477,107 +515,6 @@ CONTAINS
       END SUBROUTINE ev_loop
 
    END SUBROUTINE lrlosc_post_scf
-
-! **************************************************************************************************
-!> \brief Distribute the q points over groups of ranks. Every group owns whole {q, -q} classes, so
-!>        that the reversed transitions at q (the adjoints of the forward ones at -q) stay inside the
-!>        group. The number of groups is the smallest one whose largest share of the compressed
-!>        projections fits into MAX_MEMORY (or the input).
-!> \param kp ...
-!> \param ctrl ...
-!> \param bytes_per_q memory of the projections of (k, k+q) for all k
-!> \param para_env ...
-!> \param q_list q points of this rank's group
-!> \param qneg index of -q for every q
-!> \param para_env_grp communicator of the group (allocated)
-!> \param unit_nr ...
-! **************************************************************************************************
-   SUBROUTINE setup_q_groups(kp, ctrl, bytes_per_q, para_env, q_list, qneg, para_env_grp, unit_nr)
-      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
-      TYPE(lrlosc_control_type), INTENT(IN)              :: ctrl
-      REAL(KIND=dp), INTENT(IN)                          :: bytes_per_q
-      TYPE(mp_para_env_type), POINTER                    :: para_env
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: q_list, qneg
-      TYPE(mp_para_env_type), POINTER                    :: para_env_grp
-      INTEGER, INTENT(IN)                                :: unit_nr
-
-      INTEGER                                            :: best, bestload, color, g, ic, iq, n, &
-                                                            nclass, ngroup, nmax, nq
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: class_of, csize, gload, owner
-
-      nq = kp%nk
-      ALLOCATE (qneg(nq), class_of(nq), csize(nq), owner(nq))
-      DO iq = 1, nq
-         qneg(iq) = lrlosc_mesh_index(kp%xq, -kp%xq(:, iq))
-         IF (qneg(iq) < 1) CPABORT("lrLOSC2: the q mesh is not closed under inversion")
-      END DO
-      nclass = 0
-      class_of = 0
-      DO iq = 1, nq
-         IF (class_of(iq) > 0) CYCLE
-         nclass = nclass + 1
-         class_of(iq) = nclass
-         class_of(qneg(iq)) = nclass
-         csize(nclass) = MERGE(1, 2, qneg(iq) == iq)
-      END DO
-      nmax = MIN(para_env%num_pe, nclass)
-      IF (ctrl%num_q_groups > 0) THEN
-         ngroup = MIN(ctrl%num_q_groups, nmax)
-         CALL assign_classes(ngroup)
-      ELSE
-         ! the smallest number of groups that fits; otherwise the smallest one reaching the
-         ! minimal share (more groups only repeat the integrals without saving memory)
-         best = 1
-         bestload = HUGE(1)
-         DO ngroup = 1, nmax
-            CALL assign_classes(ngroup)
-            IF (MAXVAL(gload) < bestload) THEN
-               bestload = MAXVAL(gload)
-               best = ngroup
-            END IF
-            IF (REAL(MAXVAL(gload), dp)*bytes_per_q <= ctrl%max_memory*1.0E6_dp) EXIT
-         END DO
-         ngroup = MIN(ngroup, best)
-         CALL assign_classes(ngroup)
-      END IF
-      IF (REAL(MAXVAL(gload), dp)*bytes_per_q > ctrl%max_memory*1.0E6_dp) &
-         CPWARN("lrLOSC2: B exceeds MAX_MEMORY; using the grouping with the smallest share")
-      ! contiguous blocks of ranks form the groups
-      color = (para_env%mepos*ngroup)/para_env%num_pe
-      n = COUNT(owner(class_of(:)) == color)
-      ALLOCATE (q_list(n))
-      n = 0
-      DO iq = 1, nq
-         IF (owner(class_of(iq)) == color) THEN
-            n = n + 1
-            q_list(n) = iq
-         END IF
-      END DO
-      ALLOCATE (para_env_grp)
-      CALL para_env_grp%from_split(para_env, color)
-      IF (unit_nr > 0) THEN
-         WRITE (unit_nr, '(T3,A,T60,I7)') "LRLOSC| q groups for the three-centre projections", ngroup
-         WRITE (unit_nr, '(T3,A,T56,F25.3)') "LRLOSC| memory of the 3c projections per rank [MB]", &
-            REAL(MAXVAL(gload), dp)*bytes_per_q/1.0E6_dp
-      END IF
-      DEALLOCATE (class_of, csize, owner, gload)
-   CONTAINS
-      SUBROUTINE assign_classes(ng)
-         INTEGER, INTENT(IN)                             :: ng
-
-         IF (ALLOCATED(gload)) DEALLOCATE (gload)
-         ALLOCATE (gload(0:ng - 1))
-         gload = 0
-         ! classes of size two first, each to the least loaded group
-         DO g = 2, 1, -1
-            DO ic = 1, nclass
-               IF (csize(ic) /= g) CYCLE
-               owner(ic) = MINLOC(gload, 1) - 1
-               gload(owner(ic)) = gload(owner(ic)) + csize(ic)
-            END DO
-         END DO
-      END SUBROUTINE assign_classes
-   END SUBROUTINE setup_q_groups
 
 ! **************************************************************************************************
 !> \brief ...
@@ -617,7 +554,11 @@ CONTAINS
       CALL section_vals_val_get(section, "EPS_RI_METRIC", r_val=ctrl%eps_ri_metric)
       CALL section_vals_val_get(section, "EPS_INTEGRAL", r_val=ctrl%eps_integral)
       CALL section_vals_val_get(section, "MAX_MEMORY", r_val=ctrl%max_memory)
-      CALL section_vals_val_get(section, "NUM_Q_GROUPS", i_val=ctrl%num_q_groups)
+      CALL section_vals_val_get(section, "TIME_REVERSAL", l_val=ctrl%time_reversal)
+      CALL section_vals_val_get(section, "STORE_DIR", c_val=cval)
+      ctrl%store_dir = cval
+      CALL section_vals_val_get(section, "EIGENVALUE_FILE", c_val=cval)
+      ctrl%eig_file = cval
       CALL section_vals_val_get(section, "XC_GRID", i_val=ctrl%xc_grid)
       CALL section_vals_val_get(section, "XC_RADIAL_POINTS", i_val=ctrl%xc_nrad)
       CALL section_vals_val_get(section, "XC_ANGULAR_POINTS", i_val=ctrl%xc_nang)

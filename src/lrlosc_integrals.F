@@ -41,14 +41,11 @@ MODULE lrlosc_integrals
                                               kpoint_type
    USE lrlosc_linalg,                   ONLY: z_one,&
                                               z_zero
+   USE lrlosc_store,                    ONLY: lrlosc_store_put_t,&
+                                              lrlosc_store_type
    USE lrlosc_types,                    ONLY: lrlosc_kp_type
    USE mathconstants,                   ONLY: twopi
    USE mathlib,                         ONLY: erfc_cutoff
-!$ USE OMP_LIB,                       ONLY: omp_destroy_lock,&
-!$                                              omp_init_lock,&
-!$                                              omp_lock_kind,&
-!$                                              omp_set_lock,&
-!$                                              omp_unset_lock
    USE util,                            ONLY: sort
    USE message_passing,                 ONLY: mp_para_env_type
    USE orbital_pointers,                ONLY: ncoset
@@ -84,8 +81,7 @@ MODULE lrlosc_integrals
                                  lrlosc_op_dy = 12, &
                                  lrlosc_op_dz = 13
 
-   PUBLIC :: lrlosc_basis_init, lrlosc_basis_release, lrlosc_lattice_2c, lrlosc_build_3c_mo, &
-             lrlosc_rotate_3c_mo, &
+   PUBLIC :: lrlosc_basis_init, lrlosc_basis_release, lrlosc_lattice_2c, lrlosc_store_build, &
              lrlosc_coulomb_q, lrlosc_metric_operator
 
 CONTAINS
@@ -438,60 +434,63 @@ CONTAINS
    END SUBROUTINE lrlosc_lattice_2c
 
 ! **************************************************************************************************
-!> \brief Three-centre projections compressed to the orbital blocks of the response, for the q points
-!>        q_list of one q group (the integrals are distributed over the group):
-!>          T(ia, P, k, iq) = sum_mu,nu C*(mu,i,k) (P,0|op| phi*_k,mu phi_k+q,nu) C(nu,nocc+a,k+q),
-!>          D(l, P, k, iq)  = the same with C_lo(:,l) on both sides (diagonal in l),
-!>        with ia = (a-1) nocc + i. Every work unit (P atom, mu atom, mu cell) is transformed when it is
-!>        complete, so no AO array over the k pairs is formed. Only (nu, Rk) >= (mu, Rj) is integrated;
-!>        with B(k,k') = Bh(k,k') + Bh(k',k)^H the second half enters as a conjugated term of the
-!>        same unit. Units sharing the P atom are accumulated under one lock.
+!> \brief Build the compressed three-centre records of the store (see lrlosc_store):
+!>          T_p(ia, P) = sum_mu,nu C*(mu,i,k) (P,0|op| phi*_k,mu phi_k',nu) C(nu,nocc+a,k'),  ia = (a-1) nocc + i,
+!>          D_p(l, P)  = the same with C_lo(:,l) on both sides (diagonal in l),
+!>        for the stored representatives (T) and all pairs (D). The auxiliary functions are processed in
+!>        slabs of whole atoms that fit into max_memory per rank. Work groups (P atom, mu atom) collect all
+!>        mu cells Rj with their k phase first,
+!>          Z(mu, nu, P, k', k) = sum_Rj exp(-2 pi i k.Rj) sum_Rk exp(2 pi i k'.Rk) (P,0|op|mu,Rj nu,Rk),
+!>        i.e. the unit rows of Bh(k,k'), so that the orbital transforms are done once per group as long
+!>        products over nu. Only (nu, Rk) >= (mu, Rj) is integrated; with B(k,k') = Bh(k,k') + Bh(k',k)^H
+!>        the second half enters as a conjugated term. Groups are spread over the ranks; inside a group the
+!>        threads share the partner atoms, the (P, k', k) transforms and the records (no locks).
+!>        The slab is reduced onto the owner of every record.
+!> \param store ...
 !> \param kp ...
 !> \param ri ...
 !> \param orb ...
 !> \param op ...
 !> \param op_range ...
-!> \param q_list q points of the group
-!> \param para_env communicator of the q group
-!> \param c_mo (nao, nmo, nk) MO coefficients in the current gauge
+!> \param para_env all ranks
+!> \param c_mo (nao, nmo, nk) MO coefficients in the reference gauge
 !> \param nlo ...
 !> \param c_lo (nao, nlo, nk)
-!> \param tov (nocc*nvir, naux, nk, SIZE(q_list)), replicated in the group on exit
-!> \param dlo (nlo, naux, nk, SIZE(q_list)), replicated in the group on exit
+!> \param max_memory slab budget per rank [MB]
+!> \param unit_nr ...
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_build_3c_mo(kp, ri, orb, op, op_range, q_list, para_env, c_mo, nlo, c_lo, tov, dlo)
+   SUBROUTINE lrlosc_store_build(store, kp, ri, orb, op, op_range, para_env, c_mo, nlo, c_lo, max_memory, unit_nr)
+      TYPE(lrlosc_store_type), INTENT(INOUT)             :: store
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_basis_type), INTENT(IN)                :: ri, orb
       TYPE(coulomb_operator_type), INTENT(IN)            :: op
       REAL(KIND=dp), INTENT(IN)                          :: op_range
-      INTEGER, DIMENSION(:), INTENT(IN)                  :: q_list
       TYPE(mp_para_env_type), POINTER                    :: para_env
       COMPLEX(KIND=dp), DIMENSION(kp%nao, kp%nmo, kp%nk), &
          INTENT(IN)                                      :: c_mo
       INTEGER, INTENT(IN)                                :: nlo
       COMPLEX(KIND=dp), DIMENSION(kp%nao, nlo, kp%nk), &
          INTENT(IN)                                      :: c_lo
-      COMPLEX(KIND=dp), DIMENSION(kp%nocc*(kp%nmo - kp%nocc), ri%nbf, kp%nk, SIZE(q_list)), &
-         INTENT(OUT)                                     :: tov
-      COMPLEX(KIND=dp), DIMENSION(nlo, ri%nbf, kp%nk, SIZE(q_list)), &
-         INTENT(OUT)                                     :: dlo
+      REAL(KIND=dp), INTENT(IN)                          :: max_memory
+      INTEGER, INTENT(IN)                                :: unit_nr
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'lrlosc_build_3c_mo'
+      CHARACTER(len=*), PARAMETER                        :: routineN = 'lrlosc_store_build'
 
-      COMPLEX(KIND=dp)                                   :: pa, pb, s1, s2
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: phj, phk
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :) :: cbuf, yl, yo, yv
-      INTEGER :: gj, gk, handle, i, icount, ik, iP, iql, iu, jcell, jk, jmu, jp, kcell, knu, l, m0, &
-         mu, mu_n, nall, nao, natom, ncell, nk, nocc, nql, nu0, nu_n, nunit, nvir, P0, P_n
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: ylo
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: dslab, tslab
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :) :: cbuf, d1
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :, :) :: yo, yv, zc
+      INTEGER :: gj, gk, handle, i, iat0, iat1, ic, icount, ig, ik, iP, ip0, ipair, iq, ir, it, iu, &
+         jcell, jk, jmu, jp, kcell, kl, knu, kr, l, m0, mu, mu_n, mumax, nall, nao, natom, ncell, ngrp, &
+         nk, nmyg, nocc, npair, nPs, nrep, nslab, nsg, nu0, nu_n, nvir, P0, P_n, Pa_s, Pb_s, pmax
       INTEGER(KIND=int_8)                                :: ntriple
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: order
-      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: cells, uall, units
-      REAL(KIND=dp)                                      :: rmax
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: cost, load
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: grp_first, mygrp, order, slab_grp
+      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: cells, uall
+      REAL(KIND=dp)                                      :: bytes_per_p, rmax
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: cost, grp_cost, load, slab_cost
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: block, rcell
       REAL(KIND=dp), DIMENSION(3)                        :: rj, rk, rP
-
-!$    INTEGER(KIND=omp_lock_kind), ALLOCATABLE, DIMENSION(:) :: locks
 
       CALL timeset(routineN, handle)
       natom = kp%natom
@@ -499,16 +498,20 @@ CONTAINS
       nao = orb%nbf
       nocc = kp%nocc
       nvir = kp%nmo - nocc
-      nql = SIZE(q_list)
+      nrep = store%nrep
+      npair = store%npair
       CPASSERT(nao == kp%nao)
+      CPASSERT(store%naux == ri%nbf .AND. store%nlo == nlo)
       rmax = MAXVAL(ri%radius) + MAXVAL(orb%radius) + op_range + &
              2.0_dp*MAXVAL([(NORM2(kp%ratom(:, i)), i=1, natom)])
       CALL lattice_cells(kp%hmat, rmax, cells)
       ncell = SIZE(cells, 2)
       CALL init_md_ftable(2*(ri%maxl + 2*orb%maxl) + 8)
+      mumax = MAXVAL(orb%nsgf)
+      pmax = MAXVAL(ri%nsgf)
 
-      ! all work units (P atom, mu atom, mu cell), P in the home cell, with a cost estimate:
-      ! the block sizes of the (nu, Rk) partners that pass the screening (and the mu <-> nu order)
+      ! all units (P atom, mu atom, mu cell), P in the home cell, ordered by (P atom, mu atom), with the
+      ! number of integrals of their (nu, Rk) partners as cost
       ALLOCATE (rcell(3, natom, ncell))
       DO jcell = 1, ncell
          DO jmu = 1, natom
@@ -527,7 +530,7 @@ CONTAINS
                END DO
             END DO
          END DO
-         IF (i == 1) ALLOCATE (uall(3, MAX(nall, 1)), cost(MAX(nall, 1)), order(MAX(nall, 1)))
+         IF (i == 1) ALLOCATE (uall(3, MAX(nall, 1)), cost(MAX(nall, 1)))
       END DO
 !$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(DYNAMIC) &
 !$OMP SHARED(nall, uall, cost, rcell, kp, ri, orb, op_range, natom, ncell) &
@@ -550,233 +553,224 @@ CONTAINS
          END DO
       END DO
 !$OMP END PARALLEL DO
-      ! longest-processing-time assignment to the ranks (identical on every rank), units of this
-      ! rank kept in descending cost for the dynamic thread schedule
-      CALL sort(cost, nall, order)
-      ALLOCATE (load(0:para_env%num_pe - 1), units(3, MAX(nall, 1)))
-      load = 0.0_dp
-      nunit = 0
-      DO i = nall, 1, -1
-         icount = MINLOC(load, 1) - 1
-         load(icount) = load(icount) + cost(i)
-         IF (icount == para_env%mepos) THEN
-            nunit = nunit + 1
-            units(:, nunit) = uall(:, order(i))
+      DEALLOCATE (rcell)
+      ! groups of units with the same (P atom, mu atom); cost = integrals + orbital transforms
+      ALLOCATE (grp_first(nall + 1), grp_cost(MAX(nall, 1)))
+      ngrp = 0
+      DO iu = 1, nall
+         IF (iu > 1) THEN
+            IF (ALL(uall(1:2, iu) == uall(1:2, iu - 1))) THEN
+               grp_cost(ngrp) = grp_cost(ngrp) + 100.0_dp*cost(iu)
+               CYCLE
+            END IF
          END IF
+         ngrp = ngrp + 1
+         grp_first(ngrp) = iu
+         grp_cost(ngrp) = 100.0_dp*cost(iu) + 8.0_dp*REAL(orb%nsgf(uall(2, iu)), dp)*REAL(nao, dp)* &
+                          REAL(kp%nmo + nlo, dp)*REAL(ri%nsgf(uall(1, iu)), dp)*REAL(nk, dp)**2
       END DO
-      DEALLOCATE (uall, cost, order, load, rcell)
+      grp_first(ngrp + 1) = nall + 1
 
-      tov = z_zero
-      dlo = z_zero
+      bytes_per_p = 16.0_dp*(REAL(store%ntr, dp)*REAL(nrep, dp) + REAL(nlo, dp)*REAL(npair, dp))
       ntriple = 0
-!$    ALLOCATE (locks(natom))
-!$    DO i = 1, natom
-!$       CALL omp_init_lock(locks(i))
-!$    END DO
+      nslab = 0
+      store%dmem = z_zero
+      store%max_imag = 0.0_dp
+      ALLOCATE (zc(mumax, nao, pmax, nk, nk), yv(mumax, MAX(nvir, 1), pmax, nk, nk), yo(mumax, nocc, pmax, nk, nk), &
+                d1(nlo, pmax, nk, nk), cbuf(mumax, nao, pmax, nk))
+      ALLOCATE (slab_grp(MAX(ngrp, 1)), slab_cost(MAX(ngrp, 1)), order(MAX(ngrp, 1)), mygrp(MAX(ngrp, 1)), &
+                load(0:para_env%num_pe - 1))
+      iat0 = 1
+      DO WHILE (iat0 <= natom)
+         ! the largest run of whole atoms whose auxiliary columns fit into the budget
+         iat1 = iat0
+         DO WHILE (iat1 < natom)
+            IF (REAL(ri%first(iat1 + 1) + ri%nsgf(iat1 + 1) - ri%first(iat0), dp)*bytes_per_p > &
+                max_memory*1.0E6_dp) EXIT
+            iat1 = iat1 + 1
+         END DO
+         nslab = nslab + 1
+         Pa_s = ri%first(iat0)
+         Pb_s = ri%first(iat1) + ri%nsgf(iat1) - 1
+         nPs = Pb_s - Pa_s + 1
+         ALLOCATE (tslab(store%ntr, nPs, MAX(nrep, 1)), dslab(nlo, nPs, npair))
+         tslab = z_zero
+         dslab = z_zero
+         ! groups of the slab, longest-processing-time assignment (identical on every rank)
+         nsg = 0
+         DO ig = 1, ngrp
+            IF (uall(1, grp_first(ig)) < iat0 .OR. uall(1, grp_first(ig)) > iat1) CYCLE
+            nsg = nsg + 1
+            slab_grp(nsg) = ig
+            slab_cost(nsg) = grp_cost(ig)
+         END DO
+         IF (nsg > 0) CALL sort(slab_cost, nsg, order)
+         load = 0.0_dp
+         nmyg = 0
+         DO i = nsg, 1, -1
+            icount = MINLOC(load, 1) - 1
+            load(icount) = load(icount) + slab_cost(i)
+            IF (icount == para_env%mepos) THEN
+               nmyg = nmyg + 1
+               mygrp(nmyg) = slab_grp(order(i))
+            END IF
+         END DO
+
 !$OMP PARALLEL DEFAULT(NONE) &
-!$OMP SHARED(nunit, units, cells, kp, ri, orb, op, op_range, tov, dlo, nk, nao, natom, ncell, nql, q_list, &
-!$OMP        c_mo, c_lo, nocc, nvir, nlo, locks) &
-!$OMP PRIVATE(iu, iP, jp, jmu, jcell, knu, kcell, ik, jk, iql, l, mu, m0, mu_n, nu0, nu_n, P0, P_n, gj, gk, &
-!$OMP         rP, rj, rk, phj, phk, cbuf, block, yv, yo, yl, pa, pb, s1, s2) &
+!$OMP SHARED(nmyg, mygrp, grp_first, uall, cells, kp, ri, orb, op, op_range, tslab, dslab, nk, nao, natom, &
+!$OMP        ncell, c_mo, c_lo, nocc, nvir, nlo, store, nrep, npair, Pa_s, zc, yv, yo, d1, cbuf, mumax) &
+!$OMP PRIVATE(ig, iu, ic, iP, jmu, jcell, jp, knu, kcell, ik, jk, iq, ir, ipair, it, kl, kr, l, mu, m0, mu_n, &
+!$OMP         nu0, nu_n, P0, P_n, ip0, gj, gk, rP, rj, rk, phj, phk, block, ylo) &
 !$OMP REDUCTION(+:ntriple)
-      BLOCK
-         ! a BLOCK-local context is default-initialized in every thread
-         TYPE(coulomb_integral_context_type)             :: context
-      CALL coulomb_integral_init(context, max_am_3c=MAX(ri%maxl, orb%maxl), derivative_order=0, &
-                                 library=library_libint)
-      ALLOCATE (phj(nk), phk(nk))
-!$OMP DO SCHEDULE(DYNAMIC)
-      DO iu = 1, nunit
-         iP = units(1, iu)
-         jmu = units(2, iu)
-         jcell = units(3, iu)
-         P0 = ri%first(iP)
-         P_n = ri%nsgf(iP)
-         m0 = orb%first(jmu)
-         mu_n = orb%nsgf(jmu)
-         rP = kp%ratom(:, iP)
-         rj = kp%ratom(:, jmu) + MATMUL(kp%hmat, REAL(cells(:, jcell), dp))
-         gj = (jmu - 1)*ncell + jcell
-         ! cbuf(mu, nu, P, k') = sum_Rk exp(2 pi i k'.Rk) (P,0|op|mu,Rj nu,Rk), half (nu, Rk) >= (mu, Rj)
-         ALLOCATE (cbuf(mu_n, nao, P_n, nk))
-         cbuf = z_zero
-         DO knu = 1, natom
-            nu0 = orb%first(knu)
-            nu_n = orb%nsgf(knu)
-            DO kcell = 1, ncell
-               gk = (knu - 1)*ncell + kcell
-               IF (gk < gj) CYCLE
-               rk = kp%ratom(:, knu) + MATMUL(kp%hmat, REAL(cells(:, kcell), dp))
-               IF (NORM2(rk - rj) > orb%radius(jmu) + orb%radius(knu)) CYCLE
-               IF (NORM2(rk - rP) > ri%radius(iP) + orb%radius(knu) + op_range) CYCLE
-               ALLOCATE (block(mu_n, nu_n, P_n))
-               CALL contracted_3c(context, orb, orb, ri, jmu, knu, iP, rj, rk, rP, op, op_range, block)
-               IF (gk == gj) block = 0.5_dp*block
-               ntriple = ntriple + 1
+         BLOCK
+            ! a BLOCK-local context is default-initialized in every thread
+            TYPE(coulomb_integral_context_type)          :: context
+         CALL coulomb_integral_init(context, max_am_3c=MAX(ri%maxl, orb%maxl), derivative_order=0, &
+                                    library=library_libint)
+         ALLOCATE (phj(nk), phk(nk), ylo(mumax, nlo))
+         DO ig = 1, nmyg
+            iu = grp_first(mygrp(ig))
+            iP = uall(1, iu)
+            jmu = uall(2, iu)
+            P0 = ri%first(iP)
+            P_n = ri%nsgf(iP)
+            ip0 = P0 - Pa_s + 1
+            m0 = orb%first(jmu)
+            mu_n = orb%nsgf(jmu)
+            rP = kp%ratom(:, iP)
+!$OMP DO
+            DO it = 1, nk*nk
+               zc(:, :, :, MODULO(it - 1, nk) + 1, (it - 1)/nk + 1) = z_zero
+            END DO
+!$OMP END DO
+            DO ic = iu, grp_first(mygrp(ig) + 1) - 1
+               jcell = uall(3, ic)
+               rj = kp%ratom(:, jmu) + MATMUL(kp%hmat, REAL(cells(:, jcell), dp))
+               gj = (jmu - 1)*ncell + jcell
+!$OMP DO
                DO jk = 1, nk
-                  phk(jk) = EXP(CMPLX(0.0_dp, twopi*DOT_PRODUCT(kp%xkp(:, jk), REAL(cells(:, kcell), dp)), &
-                                      KIND=dp))
-                  cbuf(:, nu0:nu0 + nu_n - 1, :, jk) = cbuf(:, nu0:nu0 + nu_n - 1, :, jk) + phk(jk)*block
+                  cbuf(:, :, :, jk) = z_zero
                END DO
-               DEALLOCATE (block)
+!$OMP END DO
+               ! cbuf(mu, nu, P, k') = sum_Rk exp(2 pi i k'.Rk) (P,0|op|mu,Rj nu,Rk), half (nu, Rk) >= (mu, Rj);
+               ! the threads own disjoint nu columns (partner atoms)
+!$OMP DO SCHEDULE(DYNAMIC)
+               DO knu = 1, natom
+                  nu0 = orb%first(knu)
+                  nu_n = orb%nsgf(knu)
+                  DO kcell = 1, ncell
+                     gk = (knu - 1)*ncell + kcell
+                     IF (gk < gj) CYCLE
+                     rk = kp%ratom(:, knu) + MATMUL(kp%hmat, REAL(cells(:, kcell), dp))
+                     IF (NORM2(rk - rj) > orb%radius(jmu) + orb%radius(knu)) CYCLE
+                     IF (NORM2(rk - rP) > ri%radius(iP) + orb%radius(knu) + op_range) CYCLE
+                     ALLOCATE (block(mu_n, nu_n, P_n))
+                     CALL contracted_3c(context, orb, orb, ri, jmu, knu, iP, rj, rk, rP, op, op_range, block)
+                     IF (gk == gj) block = 0.5_dp*block
+                     ntriple = ntriple + 1
+                     DO jk = 1, nk
+                        phk(jk) = EXP(CMPLX(0.0_dp, twopi*DOT_PRODUCT(kp%xkp(:, jk), REAL(cells(:, kcell), dp)), &
+                                            KIND=dp))
+                        cbuf(1:mu_n, nu0:nu0 + nu_n - 1, 1:P_n, jk) = cbuf(1:mu_n, nu0:nu0 + nu_n - 1, 1:P_n, jk) + &
+                                                                     phk(jk)*block
+                     END DO
+                     DEALLOCATE (block)
+                  END DO
+               END DO
+!$OMP END DO
+               ! left phase of the mu cell: Z(:, :, :, k', k) += exp(-2 pi i k.Rj) cbuf(:, :, :, k')
+               DO ik = 1, nk
+                  phj(ik) = EXP(CMPLX(0.0_dp, -twopi*DOT_PRODUCT(kp%xkp(:, ik), REAL(cells(:, jcell), dp)), KIND=dp))
+               END DO
+!$OMP DO
+               DO it = 1, nk*nk
+                  kr = MODULO(it - 1, nk) + 1
+                  kl = (it - 1)/nk + 1
+                  zc(1:mu_n, :, 1:P_n, kr, kl) = zc(1:mu_n, :, 1:P_n, kr, kl) + phj(kl)*cbuf(1:mu_n, :, 1:P_n, kr)
+               END DO
+!$OMP END DO
             END DO
-         END DO
-         DO ik = 1, nk
-            phj(ik) = EXP(CMPLX(0.0_dp, -twopi*DOT_PRODUCT(kp%xkp(:, ik), REAL(cells(:, jcell), dp)), KIND=dp))
-         END DO
-         ! orbital transforms of the unit: y(mu, n, P, k) = sum_nu cbuf(mu, nu, P, k) C(nu, n, k)
-         ALLOCATE (yv(mu_n, MAX(nvir, 1), P_n, nk), yo(mu_n, nocc, P_n, nk), yl(mu_n, nlo, P_n, nk))
-         DO ik = 1, nk
-            DO jp = 1, P_n
-               IF (nvir > 0) CALL zgemm('N', 'N', mu_n, nvir, nao, z_one, cbuf(1, 1, jp, ik), mu_n, &
-                                        c_mo(1, nocc + 1, ik), nao, z_zero, yv(1, 1, jp, ik), mu_n)
-               CALL zgemm('N', 'N', mu_n, nocc, nao, z_one, cbuf(1, 1, jp, ik), mu_n, &
-                          c_mo(1, 1, ik), nao, z_zero, yo(1, 1, jp, ik), mu_n)
-               CALL zgemm('N', 'N', mu_n, nlo, nao, z_one, cbuf(1, 1, jp, ik), mu_n, &
-                          c_lo(1, 1, ik), nao, z_zero, yl(1, 1, jp, ik), mu_n)
+            ! orbital transforms of the group, per (P, k', k):
+            !   yv = Z C_vir(k'), yo = Z C_occ(k'), d1(l) = sum_mu C_lo*(mu,l,k) [Z C_lo(k')](mu,l)
+!$OMP DO SCHEDULE(DYNAMIC)
+            DO it = 1, P_n*nk*nk
+               jp = MODULO(it - 1, P_n) + 1
+               kr = MODULO((it - 1)/P_n, nk) + 1
+               kl = (it - 1)/(P_n*nk) + 1
+               IF (nvir > 0) CALL zgemm('N', 'N', mu_n, nvir, nao, z_one, zc(1, 1, jp, kr, kl), mumax, &
+                                        c_mo(1, nocc + 1, kr), nao, z_zero, yv(1, 1, jp, kr, kl), mumax)
+               CALL zgemm('N', 'N', mu_n, nocc, nao, z_one, zc(1, 1, jp, kr, kl), mumax, &
+                          c_mo(1, 1, kr), nao, z_zero, yo(1, 1, jp, kr, kl), mumax)
+               CALL zgemm('N', 'N', mu_n, nlo, nao, z_one, zc(1, 1, jp, kr, kl), mumax, &
+                          c_lo(1, 1, kr), nao, z_zero, ylo, mumax)
+               DO l = 1, nlo
+                  d1(l, jp, kr, kl) = SUM(CONJG(c_lo(m0:m0 + mu_n - 1, l, kl))*ylo(1:mu_n, l))
+               END DO
             END DO
-         END DO
-         DEALLOCATE (cbuf)
-         ! pair (k, k' = k+q):  Bh(k,k') = phj(k) cbuf(k') and Bh(k',k) = phj(k') cbuf(k) on the unit rows
-         !   T += phj(k) C_occ,u(k)^H y_vir(k') + conj(phj(k')) y_occ(k)^H C_vir,u(k')
-!$       CALL omp_set_lock(locks(iP))
-         DO iql = 1, nql
-            DO ik = 1, nk
-               jk = kp%kpq(ik, q_list(iql))
-               pa = phj(ik)
-               pb = CONJG(phj(jk))
+!$OMP END DO
+            ! records (k, k' = k+q):  T += C_occ,u(k)^H yv(k', k) + [ yo(k, k')^H C_vir,u(k') ]
+!$OMP DO SCHEDULE(DYNAMIC)
+            DO ir = 1, nrep
+               ipair = store%rep_list(ir)
+               ik = MODULO(ipair - 1, nk) + 1
+               iq = (ipair - 1)/nk + 1
+               jk = kp%kpq(ik, iq)
                IF (nvir > 0) THEN
-                  CALL zgemm('C', 'N', nocc, nvir*P_n, mu_n, pa, c_mo(m0, 1, ik), nao, yv(1, 1, 1, jk), mu_n, &
-                             z_one, tov(1, P0, ik, iql), nocc)
+                  CALL zgemm('C', 'N', nocc, nvir*P_n, mu_n, z_one, c_mo(m0, 1, ik), nao, yv(1, 1, 1, jk, ik), mumax, &
+                             z_one, tslab(1, ip0, ir), nocc)
                   DO jp = 1, P_n
-                     CALL zgemm('C', 'N', nocc, nvir, mu_n, pb, yo(1, 1, jp, ik), mu_n, c_mo(m0, nocc + 1, jk), &
-                                nao, z_one, tov(1, P0 + jp - 1, ik, iql), nocc)
+                     CALL zgemm('C', 'N', nocc, nvir, mu_n, z_one, yo(1, 1, jp, ik, jk), mumax, &
+                                c_mo(m0, nocc + 1, jk), nao, z_one, tslab(1, ip0 + jp - 1, ir), nocc)
                   END DO
                END IF
+            END DO
+!$OMP END DO
+!$OMP DO
+            DO ipair = 1, npair
+               ik = MODULO(ipair - 1, nk) + 1
+               iq = (ipair - 1)/nk + 1
+               jk = kp%kpq(ik, iq)
                DO jp = 1, P_n
-                  DO l = 1, nlo
-                     s1 = z_zero
-                     s2 = z_zero
-                     DO mu = 1, mu_n
-                        s1 = s1 + CONJG(c_lo(m0 + mu - 1, l, ik))*yl(mu, l, jp, jk)
-                        s2 = s2 + c_lo(m0 + mu - 1, l, jk)*CONJG(yl(mu, l, jp, ik))
-                     END DO
-                     dlo(l, P0 + jp - 1, ik, iql) = dlo(l, P0 + jp - 1, ik, iql) + pa*s1 + pb*s2
-                  END DO
+                  dslab(:, ip0 + jp - 1, ipair) = dslab(:, ip0 + jp - 1, ipair) + d1(:, jp, jk, ik) + &
+                                                  CONJG(d1(:, jp, ik, jk))
                END DO
             END DO
-         END DO
-!$       CALL omp_unset_lock(locks(iP))
-         DEALLOCATE (yv, yo, yl)
-      END DO
 !$OMP END DO
-      CALL coulomb_integral_cleanup(context)
-      END BLOCK
-      DEALLOCATE (phj, phk)
+         END DO
+         DEALLOCATE (phj, phk, ylo)
+         CALL coulomb_integral_cleanup(context)
+         END BLOCK
 !$OMP END PARALLEL
-!$    DO i = 1, natom
-!$       CALL omp_destroy_lock(locks(i))
-!$    END DO
-!$    DEALLOCATE (locks)
+
+         ! reduce every record onto its owner
+         DO ir = 1, nrep
+            ipair = store%rep_list(ir)
+            CALL para_env%sum(tslab(:, :, ir), store%owner(ipair))
+            IF (store%owner(ipair) == para_env%mepos) CALL lrlosc_store_put_t(store, ipair, Pa_s, Pb_s, tslab(:, :, ir))
+         END DO
+         DO ipair = 1, npair
+            CALL para_env%sum(dslab(:, :, ipair), store%owner(ipair))
+            IF (store%owner(ipair) == para_env%mepos) &
+               store%dmem(:, Pa_s:Pb_s, store%slot_d(ipair)) = dslab(:, :, ipair)
+         END DO
+         DEALLOCATE (tslab, dslab)
+         iat0 = iat1 + 1
+      END DO
+      DEALLOCATE (zc, yv, yo, d1, cbuf)
 
       CALL para_env%sum(ntriple)
-      DO iql = 1, nql
-         DO ik = 1, nk
-            CALL para_env%sum(tov(:, :, ik, iql))
-            CALL para_env%sum(dlo(:, :, ik, iql))
-         END DO
-      END DO
-      IF (para_env%is_source()) WRITE (*, '(T3,A,T56,I25)') "LRLOSC| three-centre atom/cell triples", ntriple
-      DEALLOCATE (cells, units)
-      CALL timestop(handle)
-   END SUBROUTINE lrlosc_build_3c_mo
-
-! **************************************************************************************************
-!> \brief Follow a unitary change of the MO gauge, C(k) <- C(k) U(k), in the compressed projections:
-!>        T(k,q) <- U_occ(k)^H T(k,q) U_vir(k+q) for every auxiliary function. U must not mix the
-!>        occupied and virtual blocks (degenerate rotations inside a gapped spectrum).
-!> \param kp ...
-!> \param umo (nmo, nmo, nk)
-!> \param q_list ...
-!> \param naux ...
-!> \param tov ...
-! **************************************************************************************************
-   SUBROUTINE lrlosc_rotate_3c_mo(kp, umo, q_list, naux, tov)
-      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
-      COMPLEX(KIND=dp), DIMENSION(kp%nmo, kp%nmo, kp%nk), &
-         INTENT(IN)                                      :: umo
-      INTEGER, DIMENSION(:), INTENT(IN)                  :: q_list
-      INTEGER, INTENT(IN)                                :: naux
-      COMPLEX(KIND=dp), DIMENSION(kp%nocc*(kp%nmo - kp%nocc), naux, kp%nk, SIZE(q_list)), &
-         INTENT(INOUT)                                   :: tov
-
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'lrlosc_rotate_3c_mo'
-      REAL(KIND=dp), PARAMETER                           :: tol = 1.0E-14_dp
-
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: tmp
-      INTEGER                                            :: handle, i, ik, iql, ip, j, jk, nk, nmo, &
-                                                            nocc, nvir
-      LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: id_occ, id_vir
-      REAL(KIND=dp)                                      :: dev_occ, dev_vir
-
-      CALL timeset(routineN, handle)
-      nk = kp%nk
-      nmo = kp%nmo
-      nocc = kp%nocc
-      nvir = nmo - nocc
-      ALLOCATE (id_occ(nk), id_vir(nk))
-      DO ik = 1, nk
-         IF (nvir > 0) THEN
-            IF (MAXVAL(ABS(umo(1:nocc, nocc + 1:nmo, ik))) > tol .OR. &
-                MAXVAL(ABS(umo(nocc + 1:nmo, 1:nocc, ik))) > tol) &
-               CPABORT("lrLOSC2: MO rotation mixes occupied and virtual orbitals")
-         END IF
-         dev_occ = 0.0_dp
-         dev_vir = 0.0_dp
-         DO j = 1, nmo
-            DO i = 1, nmo
-               IF (i <= nocc .AND. j <= nocc) THEN
-                  dev_occ = MAX(dev_occ, ABS(umo(i, j, ik) - MERGE(1.0_dp, 0.0_dp, i == j)))
-               ELSE IF (i > nocc .AND. j > nocc) THEN
-                  dev_vir = MAX(dev_vir, ABS(umo(i, j, ik) - MERGE(1.0_dp, 0.0_dp, i == j)))
-               END IF
-            END DO
-         END DO
-         id_occ(ik) = dev_occ <= tol
-         id_vir(ik) = dev_vir <= tol
-      END DO
-      IF (nvir > 0 .AND. .NOT. (ALL(id_occ) .AND. ALL(id_vir))) THEN
-!$OMP PARALLEL DEFAULT(NONE) SHARED(kp, umo, q_list, tov, id_occ, id_vir, nk, nocc, nvir, nmo, naux) &
-!$OMP PRIVATE(iql, ik, jk, ip, tmp)
-         ALLOCATE (tmp(nocc, nvir*naux))
-!$OMP DO COLLAPSE(2) SCHEDULE(DYNAMIC)
-         DO iql = 1, SIZE(q_list)
-            DO ik = 1, nk
-               jk = kp%kpq(ik, q_list(iql))
-               IF (id_occ(ik) .AND. id_vir(jk)) CYCLE
-               IF (.NOT. id_occ(ik)) THEN
-                  CALL zgemm('C', 'N', nocc, nvir*naux, nocc, z_one, umo(1, 1, ik), nmo, tov(1, 1, ik, iql), &
-                             nocc, z_zero, tmp, nocc)
-               ELSE
-                  tmp(:, :) = RESHAPE(tov(:, :, ik, iql), [nocc, nvir*naux])
-               END IF
-               IF (.NOT. id_vir(jk)) THEN
-                  DO ip = 1, naux
-                     CALL zgemm('N', 'N', nocc, nvir, nvir, z_one, tmp(1, (ip - 1)*nvir + 1), nocc, &
-                                umo(nocc + 1, nocc + 1, jk), nmo, z_zero, tov(1, ip, ik, iql), nocc)
-                  END DO
-               ELSE
-                  tov(:, :, ik, iql) = RESHAPE(tmp, [nocc*nvir, naux])
-               END IF
-            END DO
-         END DO
-!$OMP END DO
-         DEALLOCATE (tmp)
-!$OMP END PARALLEL
+      CALL para_env%max(store%max_imag)
+      IF (unit_nr > 0) THEN
+         WRITE (unit_nr, '(T3,A,T56,I25)') "LRLOSC| three-centre atom/cell triples", ntriple
+         WRITE (unit_nr, '(T3,A,T60,I7,I7)') "LRLOSC| three-centre auxiliary slabs, work groups", nslab, ngrp
+         IF (ANY(store%is_real)) WRITE (unit_nr, '(T3,A,T56,ES25.6)') &
+            "LRLOSC| max |Im T| / max |T| of real records", store%max_imag
       END IF
-      DEALLOCATE (id_occ, id_vir)
+      IF (store%max_imag > 1.0E-6_dp) &
+         CPWARN("lrLOSC2: real 3c records carry a sizeable imaginary part (time-reversal gauge?)")
+      DEALLOCATE (uall, cost, grp_first, grp_cost, slab_grp, slab_cost, order, mygrp, load, cells)
       CALL timestop(handle)
-   END SUBROUTINE lrlosc_rotate_3c_mo
+   END SUBROUTINE lrlosc_store_build
 
 ! **************************************************************************************************
 !> \brief Contracted three-centre block (a b | op | c) for three atoms at absolute positions

@@ -105,6 +105,8 @@ CONTAINS
          CALL qs_energies_init(qs_env, my_calc_forces)
          CALL get_qs_env(qs_env=qs_env, dft_control=dft_control, scf_control=scf_control, energy=energy, &
                          harris_env=harris_env)
+         ! a relaxed lrLOSC2 density of the previous geometry must not enter the next parent SCF
+         energy%lrlosc = 0.0
          IF (ASSOCIATED(harris_env)) THEN
             IF (harris_env%direct_density_matrix_energy .AND. my_calc_forces) THEN
                CPABORT("Forces are not available for the direct fitted-density-matrix energy")

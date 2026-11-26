@@ -233,7 +233,7 @@ CONTAINS
       NULLIFY (lrlosc_section)
       lrlosc_section => section_vals_get_subs_vals(input, "PROPERTIES%LRLOSC")
       CALL section_vals_get(lrlosc_section, explicit=do_lrlosc)
-      IF (do_lrlosc) CALL lrlosc_post_scf(qs_env, lrlosc_section)
+      IF (do_lrlosc) CALL lrlosc_post_scf(qs_env, lrlosc_section, calc_forces)
 
       CALL timestop(handle)
 

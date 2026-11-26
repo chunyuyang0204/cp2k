@@ -355,6 +355,15 @@ CONTAINS
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
+      CALL keyword_create(keyword, __LOCATION__, name="FORCE_NEGLECT_RESPONSE", &
+                          description="Nuclear forces of SCF 1 normally require LO_FILE_READ and "// &
+                          "KAPPA_FILE_READ, for which they are exact. With this flag, self-localized LOs "// &
+                          "and a computed curvature are also accepted, but their nuclear responses are "// &
+                          "neglected (frozen AO coefficients and frozen kappa_R): a diagnostic only.", &
+                          usage="FORCE_NEGLECT_RESPONSE T", default_l_val=.FALSE., lone_keyword_l_val=.TRUE.)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
    END SUBROUTINE create_lrlosc_section
 
 END MODULE input_cp2k_lrlosc

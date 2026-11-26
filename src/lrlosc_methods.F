@@ -40,6 +40,7 @@ MODULE lrlosc_methods
                                               lrlosc_op_dx,&
                                               lrlosc_op_overlap,&
                                               lrlosc_store_build
+   USE lrlosc_forces,                   ONLY: lrlosc_relaxed_state
    USE lrlosc_kp_data,                  ONLY: lrlosc_collect_kp_data,&
                                               lrlosc_mesh_index
    USE lrlosc_linalg,                   ONLY: herm_eig,&
@@ -71,6 +72,7 @@ MODULE lrlosc_methods
                                               qs_environment_type
    USE qs_kind_types,                   ONLY: get_qs_kind,&
                                               qs_kind_type
+   USE virial_types,                    ONLY: virial_type
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -88,9 +90,10 @@ CONTAINS
 !> \param qs_env ...
 !> \param section PROPERTIES%LRLOSC
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_post_scf(qs_env, section)
+   SUBROUTINE lrlosc_post_scf(qs_env, section, calc_forces)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(section_vals_type), POINTER                   :: section
+      LOGICAL, INTENT(IN)                                :: calc_forces
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'lrlosc_post_scf'
 
@@ -124,6 +127,7 @@ CONTAINS
       TYPE(lrlosc_lo_type)                               :: lo
       TYPE(mp_para_env_type), POINTER                    :: para_env
       TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(virial_type), POINTER                         :: virial
 
       CALL timeset(routineN, handle)
       have_store = .FALSE.
@@ -150,6 +154,31 @@ CONTAINS
 
       ! 1. parent data and basis checks
       CALL lrlosc_collect_kp_data(qs_env, kp, unit_nr)
+      IF (calc_forces) THEN
+         IF (ctrl%scf_mode /= 1) CALL cp_abort(__LOCATION__, &
+            "lrLOSC2: nuclear forces are implemented for SCF 1 only")
+         NULLIFY (virial)
+         CALL get_qs_env(qs_env, virial=virial)
+         IF (virial%pv_availability) CALL cp_abort(__LOCATION__, &
+            "lrLOSC2: the stress tensor of the lrLOSC2 correction is not implemented")
+         IF (.NOT. ctrl%force_neglect_response .AND. (LEN_TRIM(ctrl%lo_file_read) == 0 .OR. &
+                                                      LEN_TRIM(ctrl%kappa_file_read) == 0)) &
+            CALL cp_abort(__LOCATION__, "lrLOSC2: the nuclear responses of self-localized LOs and of "// &
+                          "the curvature are not implemented yet. Use LO_FILE_READ and KAPPA_FILE_READ "// &
+                          "(exact forces of that energy) or FORCE_NEGLECT_RESPONSE (diagnostic only)")
+         IF (LEN_TRIM(ctrl%lo_file_read) > 0 .AND. kp%nmo /= kp%nao) CALL cp_abort(__LOCATION__, &
+            "lrLOSC2: forces with LO_FILE_READ need all MOs (ADDED_MOS -1, nmo = nao)")
+         IF (ctrl%inner_eps_grad > 1.0E-6_dp) &
+            CPWARN("lrLOSC2 forces: INNER_EPS_GRAD > 1E-6 limits the force accuracy")
+         IF (unit_nr > 0) THEN
+            IF (ctrl%force_neglect_response .AND. (LEN_TRIM(ctrl%lo_file_read) == 0 .OR. &
+                                                   LEN_TRIM(ctrl%kappa_file_read) == 0)) THEN
+               WRITE (unit_nr, '(T3,A)') "LRLOSC| forces: LO and curvature responses NEGLECTED (diagnostic)"
+            ELSE
+               WRITE (unit_nr, '(T3,A)') "LRLOSC| forces: frozen LO file and curvature file (exact)"
+            END IF
+         END IF
+      END IF
       CALL lrlosc_basis_init(qs_env, "ORB", orb)
       ALLOCATE (sorb(kp%nao, kp%nao, kp%nk))
       CALL lrlosc_metric_operator(.TRUE., 0.0_dp, 1.0_dp, op, op_range)
@@ -306,6 +335,9 @@ CONTAINS
       END IF
       IF (LEN_TRIM(ctrl%kappa_file_write) > 0) CALL write_kappa_file(ctrl%kappa_file_write, kp, kappa%kappa_r, &
                                                                       para_env)
+      ! relaxed densities: Quickstep keeps the lrLOSC2 state, its total energy and, for forces, W - A
+      IF (ctrl%scf_mode == 1 .OR. ctrl%scf_mode == 4 .OR. ctrl%scf_mode == 5) &
+         CALL lrlosc_relaxed_state(qs_env, kp, lo, kappa%kappa_r, calc_forces, e_final, energy, unit_nr)
 
       ! full-H spectrum of the frozen-density modes: eigenvalues of diag(eps_parent) + <m|V(k)|n>
       gap_full = 0.0_dp
@@ -575,6 +607,7 @@ CONTAINS
       CALL section_vals_val_get(section, "INNER_DIIS", i_val=ctrl%inner_ndiis)
       CALL section_vals_val_get(section, "INNER_EPS_ENERGY", r_val=ctrl%inner_eps_energy)
       CALL section_vals_val_get(section, "INNER_EPS_GRAD", r_val=ctrl%inner_eps_grad)
+      CALL section_vals_val_get(section, "FORCE_NEGLECT_RESPONSE", l_val=ctrl%force_neglect_response)
       IF (ctrl%scf_mode < 0 .OR. ctrl%scf_mode > 5) &
          CPABORT("lrLOSC2: SCF must be 0 (post-SCF), 1, 2, 3, 4 or 5")
       IF (ctrl%scf_max_iter < 1 .OR. ctrl%inner_max_iter < 1 .OR. ctrl%inner_ndiis < 1) &
@@ -685,6 +718,8 @@ CONTAINS
          CALL close_file(iunit)
       END IF
       CALL para_env%bcast(lo%c_lo)
+      ALLOCATE (lo%c_ref(nao, nlo, nk))
+      lo%c_ref(:, :, :) = lo%c_lo
       ! the MO gauge of the file is irrelevant: lo2co = C_lo^H S C with the CP2K MOs. With a nearly
       ! linearly dependent basis the overlaps of two codes differ slightly, so project lo2co onto the
       ! nearest unitary matrix (polar factor) and rebuild C_lo = C lo2co^H from the CP2K MOs.
@@ -708,7 +743,10 @@ CONTAINS
       DEALLOCATE (sc, uu)
       IF (para_env%is_source()) WRITE (*, '(T3,A,T56,ES25.6)') &
          "LRLOSC| LO file: max |U U^H - 1| before projection", err
-      IF (err > 1.0E-3_dp) CPABORT("lrLOSC2: LO file orbitals are not a unitary rotation of the MOs")
+      ! with all MOs (nmo = nao) the projection is the symmetric orthonormalization of the file
+      ! orbitals in the current metric (displaced geometries); otherwise it must be a small correction
+      IF (err > MERGE(1.0E-1_dp, 1.0E-3_dp, kp%nmo == kp%nao)) &
+         CPABORT("lrLOSC2: LO file orbitals are not a unitary rotation of the MOs")
    END SUBROUTINE read_lo_file
 
 ! **************************************************************************************************

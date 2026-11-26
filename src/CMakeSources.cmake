@@ -381,6 +381,7 @@ list(
   lri_optimize_ri_basis.F
   lri_optimize_ri_basis_types.F
   lrlosc_curvature.F
+  lrlosc_forces.F
   lrlosc_integrals.F
   lrlosc_kp_data.F
   lrlosc_linalg.F

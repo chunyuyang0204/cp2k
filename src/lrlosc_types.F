@@ -99,6 +99,8 @@ MODULE lrlosc_types
       INTEGER                                     :: inner_ndiis = 8
       REAL(KIND=dp)                               :: inner_eps_energy = 1.0E-9_dp
       REAL(KIND=dp)                               :: inner_eps_grad = 1.0E-5_dp
+      ! nuclear forces: keep only the explicit terms of self-localized LOs / computed curvature
+      LOGICAL                                     :: force_neglect_response = .FALSE.
    END TYPE lrlosc_control_type
 
    ! **************************************************************************************************
@@ -134,6 +136,8 @@ MODULE lrlosc_types
    TYPE, PUBLIC :: lrlosc_lo_type
       INTEGER                                     :: nlo = 0, n_active = 0, n_occ = 0, n_vvo = 0
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :) :: c_lo, lo2co
+      ! LO_FILE_READ: the coefficients of the file, C_lo = c_ref (c_ref^H S c_ref)^-1/2 for nmo = nao
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :) :: c_ref
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)    :: mean_energy
       REAL(KIND=dp)                               :: objective_occ = 0.0_dp, objective_vir = 0.0_dp
    END TYPE lrlosc_lo_type
@@ -183,6 +187,7 @@ CONTAINS
 
       IF (ALLOCATED(lo%c_lo)) DEALLOCATE (lo%c_lo)
       IF (ALLOCATED(lo%lo2co)) DEALLOCATE (lo%lo2co)
+      IF (ALLOCATED(lo%c_ref)) DEALLOCATE (lo%c_ref)
       IF (ALLOCATED(lo%mean_energy)) DEALLOCATE (lo%mean_energy)
    END SUBROUTINE lrlosc_lo_release
 

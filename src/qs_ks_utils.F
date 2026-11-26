@@ -1061,6 +1061,7 @@ CONTAINS
       CALL check_sum_energy(energy%total, SUM(energy%ddapc_restraint), "DDAPC restraint energy")
       CALL check_sum_energy(energy%total, energy%s2_restraint, "S2 restraint energy")
       CALL check_sum_energy(energy%total, energy%dft_plus_u, "DFT+U energy")
+      CALL check_sum_energy(energy%total, energy%lrlosc, "lrLOSC2 energy")
       CALL check_sum_energy(energy%total, energy%kTS, "Electronic entropic contribution energy")
       CALL check_sum_energy(energy%total, energy%efield, "Electric field interaction energy")
       CALL check_sum_energy(energy%total, energy%efield_core, "Electric field core interaction energy")

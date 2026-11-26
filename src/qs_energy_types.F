@@ -55,6 +55,7 @@ MODULE qs_energy_types
                        efield_core = 0.0_dp, &
                        s2_restraint = 0.0_dp, &
                        dft_plus_u = 0.0_dp, & ! DFT+U energy contribution
+                       lrlosc = 0.0_dp, & ! lrLOSC2 correction of a relaxed (SCF 1/4/5) density
                        sccs_hartree = 0.0_dp, & ! SCCS Hartree energy of solute + solvent
                        sccs_pol = 0.0_dp, & ! SCCS polarisation energy
                        sccs_cav = 0.0_dp, & ! SCCS cavitation energy
@@ -184,6 +185,7 @@ CONTAINS
          qs_energy%ee_core = 0.0_dp
          qs_energy%s2_restraint = 0.0_dp
          qs_energy%dft_plus_u = 0.0_dp
+         qs_energy%lrlosc = 0.0_dp
          qs_energy%sccs_hartree = 0.0_dp
          qs_energy%sccs_pol = 0.0_dp
          qs_energy%sccs_cav = 0.0_dp

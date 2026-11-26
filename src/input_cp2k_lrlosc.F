@@ -365,6 +365,36 @@ CONTAINS
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
+      CALL keyword_create(keyword, __LOCATION__, name="FROZEN_STATE_WRITE", &
+                          description="Debug: write the parent MOs, energies, occupations and LO "// &
+                          "coefficients after the curvature (time-reversal gauge applied).", &
+                          usage="FROZEN_STATE_WRITE frozen.dat", default_c_val="")
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="FROZEN_STATE_READ", &
+                          description="Debug: use the AO coefficients, energies and occupations of a "// &
+                          "FROZEN_STATE_WRITE file as they are (not orthonormalized in the current metric) "// &
+                          "instead of the parent state and the localization.", &
+                          usage="FROZEN_STATE_READ frozen.dat", default_c_val="")
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="DEBUG_KAPPA_GRADIENT", &
+                          description="Debug: print K = sum g kappa_R for fixed weights g and its explicit "// &
+                          "nuclear gradient at frozen coefficients (SCF 0 or 1).", &
+                          usage="DEBUG_KAPPA_GRADIENT T", default_l_val=.FALSE., lone_keyword_l_val=.TRUE.)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="DEBUG_KAPPA_PART", &
+                          description="Debug (with DEBUG_KAPPA_GRADIENT): 0 the full K; 1 only the 2c part "// &
+                          "K = Re sum_q <A_q, M_q> + <B_q, V_q>; 2 only the 3c part K = Re sum_q <A_q, Pi_q> + "// &
+                          "<B_q, R_D,q> for fixed A, B.", &
+                          usage="DEBUG_KAPPA_PART 1", default_i_val=0)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
    END SUBROUTINE create_lrlosc_section
 
 END MODULE input_cp2k_lrlosc

@@ -26,7 +26,7 @@ MODULE lrlosc_linalg
    COMPLEX(KIND=dp), PARAMETER, PUBLIC :: z_one = (1.0_dp, 0.0_dp), z_zero = (0.0_dp, 0.0_dp), &
                                           z_i = (0.0_dp, 1.0_dp)
 
-   PUBLIC :: herm_eig, herm_power, herm_part, chol_solve, vec_lowdin, expm_antiherm, &
+   PUBLIC :: herm_eig, herm_power, herm_power_adjoint, herm_part, chol_solve, vec_lowdin, expm_antiherm, &
              svd_left, random_unitary, dagger, zmm, trace_inner, identity
 
 CONTAINS
@@ -191,6 +191,61 @@ CONTAINS
       END IF
       IF (PRESENT(ndrop)) ndrop = nd
    END SUBROUTINE herm_power
+
+! **************************************************************************************************
+!> \brief Adjoint of herm_power: for F = f(A) (A Hermitian, f(w) = w^p on the kept eigenvalues and 0 on
+!>        the dropped ones) and dK = Re Tr[Fbar^H dF], returns the Hermitian Abar with dK = Re Tr[Abar dA]
+!>        (Daleckii-Krein divided differences of f in the eigenbasis of A)
+!> \param a A (unchanged)
+!> \param p ...
+!> \param eps relative threshold of herm_power
+!> \param fbar gradient with respect to F
+!> \param abar gradient with respect to A, Hermitian
+! **************************************************************************************************
+   SUBROUTINE herm_power_adjoint(a, p, eps, fbar, abar)
+      COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(IN)      :: a
+      REAL(KIND=dp), INTENT(IN)                          :: p, eps
+      COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(IN)      :: fbar
+      COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(OUT)     :: abar
+
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: t, v
+      INTEGER                                            :: i, j, n
+      LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: kept
+      REAL(KIND=dp)                                      :: d, thresh
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: f, w
+
+      n = SIZE(a, 1)
+      abar = z_zero
+      IF (n == 0) RETURN
+      ALLOCATE (t(n, n), v(n, n), w(n), f(n), kept(n))
+      v(:, :) = a
+      CALL herm_eig(v, w)
+      thresh = eps*MAX(ABS(w(n)), TINY(1.0_dp))
+      DO i = 1, n
+         kept(i) = w(i) > thresh .OR. (p >= 0.0_dp .AND. w(i) > 0.0_dp)
+         f(i) = 0.0_dp
+         IF (kept(i)) f(i) = w(i)**p
+      END DO
+      ! U^H Fbar U, times the divided differences
+      CALL zmm('N', 'N', fbar, v, t)
+      CALL zmm('C', 'N', v, t, abar)
+      DO j = 1, n
+         DO i = 1, n
+            IF (ABS(w(i) - w(j)) > 1.0E-10_dp*MAX(ABS(w(i)), ABS(w(j)), TINY(1.0_dp))) THEN
+               d = (f(i) - f(j))/(w(i) - w(j))
+            ELSE IF (kept(i) .AND. kept(j)) THEN
+               d = p*(0.5_dp*(w(i) + w(j)))**(p - 1.0_dp)
+            ELSE
+               d = 0.0_dp
+            END IF
+            abar(i, j) = abar(i, j)*d
+         END DO
+      END DO
+      CALL zmm('N', 'N', v, abar, t)
+      CALL zmm('N', 'C', t, v, abar)
+      abar(:, :) = 0.5_dp*(abar + CONJG(TRANSPOSE(abar)))
+      DEALLOCATE (t, v, w, f, kept)
+   END SUBROUTINE herm_power_adjoint
 
 ! **************************************************************************************************
 !> \brief b := s^-1 b for a Hermitian positive definite s (Cholesky)

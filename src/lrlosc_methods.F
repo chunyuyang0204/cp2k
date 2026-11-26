@@ -41,6 +41,7 @@ MODULE lrlosc_methods
                                               lrlosc_op_overlap,&
                                               lrlosc_store_build
    USE lrlosc_forces,                   ONLY: lrlosc_relaxed_state
+   USE lrlosc_kappa_grad,               ONLY: lrlosc_debug_kappa_gradient
    USE lrlosc_kp_data,                  ONLY: lrlosc_collect_kp_data,&
                                               lrlosc_mesh_index
    USE lrlosc_linalg,                   ONLY: herm_eig,&
@@ -58,6 +59,7 @@ MODULE lrlosc_methods
    USE lrlosc_xc,                       ONLY: lrlosc_xc_curvature
    USE integral_library_types,          ONLY: coulomb_operator_type
    USE lrlosc_store,                    ONLY: lrlosc_store_add_gauge,&
+                                              lrlosc_tr_check,&
                                               lrlosc_store_init,&
                                               lrlosc_store_release,&
                                               lrlosc_store_reset_gauge,&
@@ -214,7 +216,11 @@ CONTAINS
       END IF
 
       ! 2. localized orbitals
-      IF (LEN_TRIM(ctrl%lo_file_read) > 0) THEN
+      IF (LEN_TRIM(ctrl%frozen_state_read) > 0) THEN
+         CALL read_frozen_state(ctrl%frozen_state_read, kp, lo, para_env)
+         IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,A)') "LRLOSC| frozen MO/LO coefficients read from ", &
+            TRIM(ctrl%frozen_state_read)
+      ELSE IF (LEN_TRIM(ctrl%lo_file_read) > 0) THEN
          CALL read_lo_file(ctrl%lo_file_read, kp, lo, para_env)
          IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,A)') "LRLOSC| localized orbitals read from ", &
             TRIM(ctrl%lo_file_read)
@@ -263,6 +269,11 @@ CONTAINS
          kappa%xc_q = z_zero
          IF (ctrl%scf_mode < 2) THEN
             CALL curvature(.TRUE.)
+            IF (ctrl%debug_kappa_gradient) &
+               CALL lrlosc_debug_kappa_gradient(qs_env, kp, ctrl, lo, kappa, store, ri, orb, op, op_range, &
+                                                m_q, v_q, para_env, unit_nr)
+            IF (LEN_TRIM(ctrl%frozen_state_write) > 0) &
+               CALL write_frozen_state(ctrl%frozen_state_write, kp, lo, para_env)
             DEALLOCATE (m_q, v_q)
             CALL lrlosc_store_release(store)
             have_store = .FALSE.
@@ -431,7 +442,13 @@ CONTAINS
 
          tr_ok = .FALSE.
          tr_dev = 0.0_dp
-         IF (ctrl%time_reversal) CALL lrlosc_tr_gauge(kp, lo%lo2co, tr_ok, tr_dev)
+         IF (ctrl%time_reversal) THEN
+            IF (LEN_TRIM(ctrl%frozen_state_read) > 0) THEN
+               CALL lrlosc_tr_check(kp, tr_ok)
+            ELSE
+               CALL lrlosc_tr_gauge(kp, lo%lo2co, tr_ok, tr_dev)
+            END IF
+         END IF
          IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,T60,L7,ES14.4)') &
             "LRLOSC| time-reversal MO gauge applied, deviation", tr_ok, tr_dev
          IF (.NOT. have_store .OR. (store%tr .NEQV. tr_ok)) THEN
@@ -608,6 +625,12 @@ CONTAINS
       CALL section_vals_val_get(section, "INNER_EPS_ENERGY", r_val=ctrl%inner_eps_energy)
       CALL section_vals_val_get(section, "INNER_EPS_GRAD", r_val=ctrl%inner_eps_grad)
       CALL section_vals_val_get(section, "FORCE_NEGLECT_RESPONSE", l_val=ctrl%force_neglect_response)
+      CALL section_vals_val_get(section, "FROZEN_STATE_WRITE", c_val=cval)
+      ctrl%frozen_state_write = cval
+      CALL section_vals_val_get(section, "FROZEN_STATE_READ", c_val=cval)
+      ctrl%frozen_state_read = cval
+      CALL section_vals_val_get(section, "DEBUG_KAPPA_GRADIENT", l_val=ctrl%debug_kappa_gradient)
+      CALL section_vals_val_get(section, "DEBUG_KAPPA_PART", i_val=ctrl%debug_kappa_part)
       IF (ctrl%scf_mode < 0 .OR. ctrl%scf_mode > 5) &
          CPABORT("lrLOSC2: SCF must be 0 (post-SCF), 1, 2, 3, 4 or 5")
       IF (ctrl%scf_max_iter < 1 .OR. ctrl%inner_max_iter < 1 .OR. ctrl%inner_ndiis < 1) &
@@ -629,6 +652,113 @@ CONTAINS
          CPABORT("lrLOSC2: COULOMB_HEAD GB needs DIELECTRIC > 0 or DIELECTRIC_MODE PARENT_RPA")
       IF (ctrl%loc_guess == lrlosc_guess_identity) CONTINUE
    END SUBROUTINE read_control
+
+! **************************************************************************************************
+!> \brief Debug state file: "nk nao nmo nocc nlo", per k "ik kx ky kz", eps(nmo), occ(nmo), then
+!>        C(nao,nmo) and C_lo(nao,nlo) as "re im" lines in column-major order
+!> \param fname ...
+!> \param kp ...
+!> \param lo ...
+!> \param para_env ...
+! **************************************************************************************************
+   SUBROUTINE write_frozen_state(fname, kp, lo, para_env)
+      CHARACTER(LEN=*), INTENT(IN)                       :: fname
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
+      TYPE(lrlosc_lo_type), INTENT(IN)                   :: lo
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+
+      INTEGER                                            :: i, ik, iunit, j
+
+      IF (para_env%is_source()) THEN
+         CALL open_file(fname, file_status="REPLACE", file_action="WRITE", unit_number=iunit)
+         WRITE (iunit, '(5I8)') kp%nk, kp%nao, kp%nmo, kp%nocc, lo%nlo
+         DO ik = 1, kp%nk
+            WRITE (iunit, '(I8,3ES26.16)') ik, kp%xkp(:, ik)
+            DO j = 1, kp%nmo
+               WRITE (iunit, '(2ES26.16)') kp%eps(j, ik), kp%occ(j, ik)
+            END DO
+            DO j = 1, kp%nmo
+               DO i = 1, kp%nao
+                  WRITE (iunit, '(2ES26.16)') kp%c(i, j, ik)
+               END DO
+            END DO
+            DO j = 1, lo%nlo
+               DO i = 1, kp%nao
+                  WRITE (iunit, '(2ES26.16)') lo%c_lo(i, j, ik)
+               END DO
+            END DO
+         END DO
+         CALL close_file(iunit)
+      END IF
+   END SUBROUTINE write_frozen_state
+
+! **************************************************************************************************
+!> \brief Read a write_frozen_state file into kp (C, eps, occ) and lo (C_lo; lo2co = C_lo^H S C)
+!> \param fname ...
+!> \param kp ...
+!> \param lo ...
+!> \param para_env ...
+! **************************************************************************************************
+   SUBROUTINE read_frozen_state(fname, kp, lo, para_env)
+      CHARACTER(LEN=*), INTENT(IN)                       :: fname
+      TYPE(lrlosc_kp_type), INTENT(INOUT)                :: kp
+      TYPE(lrlosc_lo_type), INTENT(INOUT)                :: lo
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: sc
+      INTEGER                                            :: i, idum, ik, iunit, j, jk, nlo
+      INTEGER, DIMENSION(5)                              :: dims
+      REAL(KIND=dp), DIMENSION(2)                        :: zz
+      REAL(KIND=dp), DIMENSION(3)                        :: xk
+
+      IF (para_env%is_source()) THEN
+         CALL open_file(fname, file_status="OLD", file_action="READ", unit_number=iunit)
+         READ (iunit, *) dims
+      END IF
+      CALL para_env%bcast(dims)
+      IF (dims(1) /= kp%nk .OR. dims(2) /= kp%nao .OR. dims(3) /= kp%nmo .OR. dims(4) /= kp%nocc) &
+         CPABORT("lrLOSC2: frozen state dimensions differ")
+      nlo = dims(5)
+      CALL lrlosc_lo_release(lo)
+      lo%nlo = nlo
+      ALLOCATE (lo%c_lo(kp%nao, nlo, kp%nk), lo%lo2co(nlo, kp%nmo, kp%nk), lo%mean_energy(nlo))
+      lo%mean_energy = 0.0_dp
+      IF (para_env%is_source()) THEN
+         DO ik = 1, kp%nk
+            READ (iunit, *) idum, xk
+            jk = lrlosc_mesh_index(kp%xkp, xk)
+            IF (jk < 1) CPABORT("lrLOSC2: frozen state k point is not on the mesh")
+            DO j = 1, kp%nmo
+               READ (iunit, *) zz
+               kp%eps(j, jk) = zz(1)
+               kp%occ(j, jk) = zz(2)
+            END DO
+            DO j = 1, kp%nmo
+               DO i = 1, kp%nao
+                  READ (iunit, *) zz
+                  kp%c(i, j, jk) = CMPLX(zz(1), zz(2), KIND=dp)
+               END DO
+            END DO
+            DO j = 1, nlo
+               DO i = 1, kp%nao
+                  READ (iunit, *) zz
+                  lo%c_lo(i, j, jk) = CMPLX(zz(1), zz(2), KIND=dp)
+               END DO
+            END DO
+         END DO
+         CALL close_file(iunit)
+      END IF
+      CALL para_env%bcast(kp%eps)
+      CALL para_env%bcast(kp%occ)
+      CALL para_env%bcast(kp%c)
+      CALL para_env%bcast(lo%c_lo)
+      ALLOCATE (sc(kp%nao, kp%nmo))
+      DO ik = 1, kp%nk
+         CALL zmm('N', 'N', kp%s(:, :, ik), kp%c(:, :, ik), sc)
+         CALL zmm('C', 'N', lo%c_lo(:, :, ik), sc, lo%lo2co(:, :, ik))
+      END DO
+      DEALLOCATE (sc)
+   END SUBROUTINE read_frozen_state
 
 ! **************************************************************************************************
 !> \brief LO file: "nk nao nlo", then per k "ik kx ky kz" followed by C_lo(nao,nlo) and

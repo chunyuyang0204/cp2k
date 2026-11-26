@@ -23,7 +23,9 @@ MODULE lrlosc_integrals
                                               gto_basis_set_p_type,&
                                               gto_basis_set_type
    USE coulomb_integral_interface,      ONLY: compute_coulomb_2c,&
+                                              compute_coulomb_2c_derivs,&
                                               compute_coulomb_3c,&
+                                              compute_coulomb_3c_derivs,&
                                               coulomb_integral_cleanup,&
                                               coulomb_integral_context_type,&
                                               coulomb_integral_init,&
@@ -35,13 +37,15 @@ MODULE lrlosc_integrals
    USE integral_library_types,          ONLY: library_libint
    USE kinds,                           ONLY: dp,&
                                               int_8
-   USE kpoint_coulomb_2c,               ONLY: add_ewald_reciprocal
+   USE kpoint_coulomb_2c,               ONLY: add_ewald_reciprocal,&
+                                              ewald_reciprocal_force
    USE kpoint_types,                    ONLY: kpoint_create,&
                                               kpoint_release,&
                                               kpoint_type
    USE lrlosc_linalg,                   ONLY: z_one,&
                                               z_zero
-   USE lrlosc_store,                    ONLY: lrlosc_store_put_t,&
+   USE lrlosc_store,                    ONLY: lrlosc_store_load_t,&
+                                              lrlosc_store_put_t,&
                                               lrlosc_store_type
    USE lrlosc_types,                    ONLY: lrlosc_kp_type
    USE mathconstants,                   ONLY: twopi
@@ -82,7 +86,8 @@ MODULE lrlosc_integrals
                                  lrlosc_op_dz = 13
 
    PUBLIC :: lrlosc_basis_init, lrlosc_basis_release, lrlosc_lattice_2c, lrlosc_store_build, &
-             lrlosc_coulomb_q, lrlosc_metric_operator
+             lrlosc_coulomb_q, lrlosc_metric_operator, lrlosc_lattice_2c_force, lrlosc_store_force, &
+             lrlosc_coulomb_q_force
 
 CONTAINS
 
@@ -956,5 +961,719 @@ CONTAINS
          IF (para_env%mepos == 0) il = ik/para_env%num_pe
       END SUBROUTINE local_index
    END SUBROUTINE lrlosc_coulomb_q
+
+! **************************************************************************************************
+!> \brief Derivative of the contracted two-centre block (a | op | b) with respect to the position of a
+!> \param context derivative context (Coulomb operators)
+!> \param basa ...
+!> \param basb ...
+!> \param iat ...
+!> \param jat ...
+!> \param rab vector from a to b
+!> \param op_kind lrlosc_op_overlap or lrlosc_op_coulomb
+!> \param op ...
+!> \param dblock (nsgf_a, nsgf_b, 3)
+! **************************************************************************************************
+   SUBROUTINE contracted_2c_deriv(context, basa, basb, iat, jat, rab, op_kind, op, dblock)
+      TYPE(coulomb_integral_context_type), INTENT(INOUT) :: context
+      TYPE(lrlosc_basis_type), INTENT(IN)                :: basa, basb
+      INTEGER, INTENT(IN)                                :: iat, jat
+      REAL(KIND=dp), DIMENSION(3), INTENT(IN)            :: rab
+      INTEGER, INTENT(IN)                                :: op_kind
+      TYPE(coulomb_operator_type), INTENT(IN)            :: op
+      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)     :: dblock
+
+      INTEGER                                            :: idir, iset, jset, ncoa, ncob, nseta, &
+                                                            nsetb, sgfa, sgfb
+      INTEGER, DIMENSION(:), POINTER                     :: la_max, la_min, lb_max, lb_min, npgfa, &
+                                                            npgfb, nsgfa, nsgfb
+      INTEGER, DIMENSION(:, :), POINTER                  :: first_sgfa, first_sgfb
+      REAL(KIND=dp)                                      :: dab
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: tmp
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: dsab
+      REAL(KIND=dp), DIMENSION(:), POINTER               :: set_radius_a, set_radius_b
+      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: rpgfa, rpgfb, scon_a, scon_b, sphi_a, &
+                                                            sphi_b, zeta, zetb
+      TYPE(gto_basis_set_type), POINTER                  :: ba, bb
+
+      ba => basa%kinds(basa%kind_of(iat))%gto_basis_set
+      bb => basb%kinds(basb%kind_of(jat))%gto_basis_set
+      CALL get_gto_basis_set(ba, lmax=la_max, lmin=la_min, npgf=npgfa, nset=nseta, nsgf_set=nsgfa, &
+                             first_sgf=first_sgfa, sphi=sphi_a, scon=scon_a, zet=zeta, pgf_radius=rpgfa, &
+                             set_radius=set_radius_a)
+      CALL get_gto_basis_set(bb, lmax=lb_max, lmin=lb_min, npgf=npgfb, nset=nsetb, nsgf_set=nsgfb, &
+                             first_sgf=first_sgfb, sphi=sphi_b, scon=scon_b, zet=zetb, pgf_radius=rpgfb, &
+                             set_radius=set_radius_b)
+      dab = NORM2(rab)
+      dblock = 0.0_dp
+      DO iset = 1, nseta
+         sgfa = first_sgfa(1, iset)
+         DO jset = 1, nsetb
+            sgfb = first_sgfb(1, jset)
+            IF (op_kind == lrlosc_op_overlap) THEN
+               IF (set_radius_a(iset) + set_radius_b(jset) < dab) CYCLE
+               ncoa = npgfa(iset)*(ncoset(la_max(iset)) - ncoset(la_min(iset) - 1))
+               ncob = npgfb(jset)*(ncoset(lb_max(jset)) - ncoset(lb_min(jset) - 1))
+               ALLOCATE (dsab(ncoa, ncob, 3), tmp(nsgfa(iset), ncob))
+               dsab = 0.0_dp
+               ! dab of overlap_ab is the derivative with respect to centre a (as for lrlosc_op_dx)
+               CALL overlap_ab(la_max(iset), la_min(iset), npgfa(iset), rpgfa(:, iset), zeta(:, iset), &
+                               lb_max(jset), lb_min(jset), npgfb(jset), rpgfb(:, jset), zetb(:, jset), &
+                               rab, dab=dsab)
+               DO idir = 1, 3
+                  tmp = MATMUL(TRANSPOSE(scon_a(1:ncoa, sgfa:sgfa + nsgfa(iset) - 1)), dsab(:, :, idir))
+                  dblock(sgfa:sgfa + nsgfa(iset) - 1, sgfb:sgfb + nsgfb(jset) - 1, idir) = &
+                     MATMUL(tmp, scon_b(1:ncob, sgfb:sgfb + nsgfb(jset) - 1))
+               END DO
+            ELSE
+               ncoa = npgfa(iset)*ncoset(la_max(iset))
+               ncob = npgfb(jset)*ncoset(lb_max(jset))
+               ALLOCATE (dsab(ncoa, ncob, 3), tmp(nsgfa(iset), ncob))
+               dsab = 0.0_dp
+               CALL compute_coulomb_2c_derivs(dsab, la_min(iset), la_max(iset), npgfa(iset), zeta(:, iset), &
+                                              rpgfa(:, iset), [0.0_dp, 0.0_dp, 0.0_dp], lb_min(jset), &
+                                              lb_max(jset), npgfb(jset), zetb(:, jset), rpgfb(:, jset), &
+                                              rab, dab, context, op)
+               DO idir = 1, 3
+                  tmp = MATMUL(TRANSPOSE(sphi_a(1:ncoa, sgfa:sgfa + nsgfa(iset) - 1)), dsab(:, :, idir))
+                  dblock(sgfa:sgfa + nsgfa(iset) - 1, sgfb:sgfb + nsgfb(jset) - 1, idir) = &
+                     MATMUL(tmp, sphi_b(1:ncob, sgfb:sgfb + nsgfb(jset) - 1))
+               END DO
+            END IF
+            DEALLOCATE (dsab, tmp)
+         END DO
+      END DO
+   END SUBROUTINE contracted_2c_deriv
+
+! **************************************************************************************************
+!> \brief Nuclear gradient of K = Re sum_k sum_ab conj(Xbar_ab(k)) X_ab(k) for the lattice sums
+!>        X_ab(k) = sum_T exp(+2 pi i k.T) (a,0|op|b,T) of lrlosc_lattice_2c
+!> \param qs_env ...
+!> \param kp ...
+!> \param basa ...
+!> \param basb ...
+!> \param op_kind lrlosc_op_overlap or lrlosc_op_coulomb
+!> \param op ...
+!> \param op_range ...
+!> \param xk (3, nx)
+!> \param xbar (nbf_a, nbf_b, nx), replicated
+!> \param grad (3, natom), accumulated (replicated on exit)
+! **************************************************************************************************
+   SUBROUTINE lrlosc_lattice_2c_force(qs_env, kp, basa, basb, op_kind, op, op_range, xk, xbar, grad)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
+      TYPE(lrlosc_basis_type), INTENT(IN)                :: basa, basb
+      INTEGER, INTENT(IN)                                :: op_kind
+      TYPE(coulomb_operator_type), INTENT(IN)            :: op
+      REAL(KIND=dp), INTENT(IN)                          :: op_range
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: xk
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: xbar
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT)      :: grad
+
+      CHARACTER(len=*), PARAMETER :: routineN = 'lrlosc_lattice_2c_force'
+
+      COMPLEX(KIND=dp)                                   :: phase
+      INTEGER                                            :: a0, b0, handle, i, iat, icell, icount, &
+                                                            idir, ik, iu, jat, na, natom, nb, ncell, &
+                                                            nunit
+      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: cells, units
+      REAL(KIND=dp)                                      :: rmax
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: gam, gloc
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: dblock
+      REAL(KIND=dp), DIMENSION(3)                        :: ga, rab
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+
+      CALL timeset(routineN, handle)
+      CALL get_qs_env(qs_env, para_env=para_env)
+      natom = kp%natom
+      rmax = MAXVAL(basa%radius) + MAXVAL(basb%radius) + op_range + &
+             2.0_dp*MAXVAL([(NORM2(kp%ratom(:, iat)), iat=1, natom)])
+      CALL lattice_cells(kp%hmat, rmax, cells)
+      ncell = SIZE(cells, 2)
+      IF (op_kind == lrlosc_op_coulomb) CALL init_md_ftable(2*(basa%maxl + basb%maxl) + 10)
+      DO i = 1, 2
+         nunit = 0
+         icount = 0
+         DO iat = 1, natom
+            DO jat = 1, natom
+               DO icell = 1, ncell
+                  rab = kp%ratom(:, jat) + MATMUL(kp%hmat, REAL(cells(:, icell), dp)) - kp%ratom(:, iat)
+                  IF (NORM2(rab) > basa%radius(iat) + basb%radius(jat) + op_range) CYCLE
+                  icount = icount + 1
+                  IF (MODULO(icount - 1, para_env%num_pe) /= para_env%mepos) CYCLE
+                  nunit = nunit + 1
+                  IF (i == 2) units(:, nunit) = [iat, jat, icell]
+               END DO
+            END DO
+         END DO
+         IF (i == 1) ALLOCATE (units(3, MAX(nunit, 1)))
+      END DO
+
+      ALLOCATE (gloc(3, natom))
+      gloc = 0.0_dp
+!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP SHARED(nunit, units, cells, kp, basa, basb, op_kind, op, xk, xbar, gloc, natom) &
+!$OMP PRIVATE(iu, iat, jat, icell, na, nb, a0, b0, rab, ik, phase, dblock, gam, ga, idir)
+      BLOCK
+         TYPE(coulomb_integral_context_type)             :: context
+         REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: gthr
+      IF (op_kind == lrlosc_op_coulomb) &
+         CALL coulomb_integral_init(context, max_am_2c=MAX(basa%maxl, basb%maxl), &
+                                    derivative_order=1, library=library_libint)
+      ALLOCATE (gthr(3, natom))
+      gthr = 0.0_dp
+!$OMP DO SCHEDULE(DYNAMIC)
+      DO iu = 1, nunit
+         iat = units(1, iu)
+         jat = units(2, iu)
+         icell = units(3, iu)
+         na = basa%nsgf(iat)
+         a0 = basa%first(iat)
+         nb = basb%nsgf(jat)
+         b0 = basb%first(jat)
+         rab = kp%ratom(:, jat) + MATMUL(kp%hmat, REAL(cells(:, icell), dp)) - kp%ratom(:, iat)
+         ALLOCATE (dblock(na, nb, 3), gam(na, nb))
+         ! gamma_ab(T) = Re sum_k conj(Xbar_ab(k)) exp(+2 pi i k.T)
+         gam = 0.0_dp
+         DO ik = 1, SIZE(xk, 2)
+            phase = EXP(CMPLX(0.0_dp, twopi*DOT_PRODUCT(xk(:, ik), REAL(cells(:, icell), dp)), KIND=dp))
+            gam = gam + REAL(CONJG(xbar(a0:a0 + na - 1, b0:b0 + nb - 1, ik))*phase, dp)
+         END DO
+         CALL contracted_2c_deriv(context, basa, basb, iat, jat, rab, op_kind, op, dblock)
+         DO idir = 1, 3
+            ga(idir) = SUM(gam*dblock(:, :, idir))
+         END DO
+         gthr(:, iat) = gthr(:, iat) + ga
+         gthr(:, jat) = gthr(:, jat) - ga
+         DEALLOCATE (dblock, gam)
+      END DO
+!$OMP END DO
+!$OMP CRITICAL(lrlosc_2c_force_add)
+      gloc = gloc + gthr
+!$OMP END CRITICAL(lrlosc_2c_force_add)
+      DEALLOCATE (gthr)
+      IF (op_kind == lrlosc_op_coulomb) CALL coulomb_integral_cleanup(context)
+      END BLOCK
+!$OMP END PARALLEL
+      CALL para_env%sum(gloc)
+      grad(:, :) = grad + gloc
+      DEALLOCATE (cells, units, gloc)
+      CALL timestop(handle)
+   END SUBROUTINE lrlosc_lattice_2c_force
+
+! **************************************************************************************************
+!> \brief Derivatives of the contracted three-centre block (a b | op | c) with respect to the positions
+!>        of a and b (that of c is minus their sum)
+!> \param context derivative context
+!> \param basa ...
+!> \param basb ...
+!> \param basc ...
+!> \param iat ...
+!> \param jat ...
+!> \param kat ...
+!> \param ra ...
+!> \param rb ...
+!> \param rc ...
+!> \param op ...
+!> \param op_range ...
+!> \param dblock (nsgf_a, nsgf_b, nsgf_c, 3, 2)
+! **************************************************************************************************
+   SUBROUTINE contracted_3c_deriv(context, basa, basb, basc, iat, jat, kat, ra, rb, rc, op, op_range, dblock)
+      TYPE(coulomb_integral_context_type), INTENT(INOUT) :: context
+      TYPE(lrlosc_basis_type), INTENT(IN)                :: basa, basb, basc
+      INTEGER, INTENT(IN)                                :: iat, jat, kat
+      REAL(KIND=dp), DIMENSION(3), INTENT(IN)            :: ra, rb, rc
+      TYPE(coulomb_operator_type), INTENT(IN)            :: op
+      REAL(KIND=dp), INTENT(IN)                          :: op_range
+      REAL(KIND=dp), DIMENSION(:, :, :, :, :), &
+         INTENT(OUT)                                     :: dblock
+
+      INTEGER                                            :: ic, icen, idir, iset, jset, kset, ncoa, &
+                                                            ncob, ncoc, nseta, nsetb, nsetc, sa, sb, &
+                                                            sc
+      INTEGER, DIMENSION(:), POINTER                     :: la_max, la_min, lb_max, lb_min, lc_max, &
+                                                            lc_min, npgfa, npgfb, npgfc, nsgfa, &
+                                                            nsgfb, nsgfc
+      INTEGER, DIMENSION(:, :), POINTER                  :: first_sgfa, first_sgfb, first_sgfc
+      REAL(KIND=dp)                                      :: dab, dac, dbc
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: tmp2
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: tmp
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :)  :: d1, d2
+      REAL(KIND=dp), DIMENSION(:), POINTER               :: set_radius_a, set_radius_b, set_radius_c
+      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: rpgfa, rpgfb, rpgfc, sphi_a, sphi_b, &
+                                                            sphi_c, zeta, zetb, zetc
+      TYPE(gto_basis_set_type), POINTER                  :: ba, bb, bc
+
+      ba => basa%kinds(basa%kind_of(iat))%gto_basis_set
+      bb => basb%kinds(basb%kind_of(jat))%gto_basis_set
+      bc => basc%kinds(basc%kind_of(kat))%gto_basis_set
+      CALL get_gto_basis_set(ba, lmax=la_max, lmin=la_min, npgf=npgfa, nset=nseta, nsgf_set=nsgfa, &
+                             first_sgf=first_sgfa, sphi=sphi_a, zet=zeta, pgf_radius=rpgfa, &
+                             set_radius=set_radius_a)
+      CALL get_gto_basis_set(bb, lmax=lb_max, lmin=lb_min, npgf=npgfb, nset=nsetb, nsgf_set=nsgfb, &
+                             first_sgf=first_sgfb, sphi=sphi_b, zet=zetb, pgf_radius=rpgfb, &
+                             set_radius=set_radius_b)
+      CALL get_gto_basis_set(bc, lmax=lc_max, lmin=lc_min, npgf=npgfc, nset=nsetc, nsgf_set=nsgfc, &
+                             first_sgf=first_sgfc, sphi=sphi_c, zet=zetc, pgf_radius=rpgfc, &
+                             set_radius=set_radius_c)
+      dab = NORM2(rb - ra)
+      dac = NORM2(rc - ra)
+      dbc = NORM2(rc - rb)
+      dblock = 0.0_dp
+      DO iset = 1, nseta
+         ncoa = npgfa(iset)*ncoset(la_max(iset))
+         sa = first_sgfa(1, iset)
+         DO jset = 1, nsetb
+            IF (set_radius_a(iset) + set_radius_b(jset) < dab) CYCLE
+            ncob = npgfb(jset)*ncoset(lb_max(jset))
+            sb = first_sgfb(1, jset)
+            DO kset = 1, nsetc
+               IF (set_radius_a(iset) + set_radius_c(kset) + op_range < dac) CYCLE
+               IF (set_radius_b(jset) + set_radius_c(kset) + op_range < dbc) CYCLE
+               ncoc = npgfc(kset)*ncoset(lc_max(kset))
+               sc = first_sgfc(1, kset)
+               IF (ncoa*ncob*ncoc == 0) CYCLE
+               ALLOCATE (d1(ncoa, ncob, ncoc, 3), d2(ncoa, ncob, ncoc, 3))
+               d1 = 0.0_dp
+               d2 = 0.0_dp
+               CALL compute_coulomb_3c_derivs(d1, d2, la_min(iset), la_max(iset), npgfa(iset), zeta(:, iset), &
+                                              rpgfa(:, iset), ra, lb_min(jset), lb_max(jset), npgfb(jset), &
+                                              zetb(:, jset), rpgfb(:, jset), rb, lc_min(kset), lc_max(kset), &
+                                              npgfc(kset), zetc(:, kset), rpgfc(:, kset), rc, dab, dac, dbc, &
+                                              context, op)
+               ALLOCATE (tmp(ncoa, ncob, nsgfc(kset)), tmp2(nsgfa(iset), ncob))
+               DO icen = 1, 2
+                  DO idir = 1, 3
+                     tmp = 0.0_dp
+                     DO ic = 1, ncoc
+                        IF (icen == 1) THEN
+                           CALL add_outer(tmp, d1(:, :, ic, idir), sphi_c(ic, sc:sc + nsgfc(kset) - 1))
+                        ELSE
+                           CALL add_outer(tmp, d2(:, :, ic, idir), sphi_c(ic, sc:sc + nsgfc(kset) - 1))
+                        END IF
+                     END DO
+                     DO ic = 1, nsgfc(kset)
+                        tmp2 = MATMUL(TRANSPOSE(sphi_a(1:ncoa, sa:sa + nsgfa(iset) - 1)), tmp(:, :, ic))
+                        dblock(sa:sa + nsgfa(iset) - 1, sb:sb + nsgfb(jset) - 1, sc + ic - 1, idir, icen) = &
+                           MATMUL(tmp2, sphi_b(1:ncob, sb:sb + nsgfb(jset) - 1))
+                     END DO
+                  END DO
+               END DO
+               DEALLOCATE (d1, d2, tmp, tmp2)
+            END DO
+         END DO
+      END DO
+   CONTAINS
+      SUBROUTINE add_outer(t, m, v)
+         REAL(KIND=dp), DIMENSION(:, :, :), INTENT(INOUT) :: t
+         REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)      :: m
+         REAL(KIND=dp), DIMENSION(:), INTENT(IN)         :: v
+
+         INTEGER                                         :: l
+
+         DO l = 1, SIZE(v)
+            IF (v(l) /= 0.0_dp) t(:, :, l) = t(:, :, l) + v(l)*m
+         END DO
+      END SUBROUTINE add_outer
+   END SUBROUTINE contracted_3c_deriv
+
+! **************************************************************************************************
+!> \brief Nuclear gradient of the Coulomb curvature through its three-centre records (reverse of
+!>        lrlosc_store_build at frozen orbital coefficients). The record adjoints are
+!>          Tbar_p(ia, P) = 2 spin w_k / gap_ia sum_Q T_p(ia, Q) Omega_q(P, Q),
+!>          Dbar_p(l, P)  = w_k Rbar_q(P, l),
+!>        folded onto the stored representatives (conjugate time-reversal partners, real part of real
+!>        records). They are transformed back to Zbar(mu, nu, P, k', k), Fourier transformed to the
+!>        (mu Rj, nu Rk) cells and contracted with the integral derivatives:
+!>          dK = sum_{P0, mu Rj, nu Rk} Re[sum_k,k' conj(Zbar(k',k)) e^{-ik.Rj} e^{ik'.Rk}] d(P0|mu Rj nu Rk).
+!>        The work groups, slabs and cell screening are those of lrlosc_store_build.
+!> \param store records in the reference gauge (identity gauge required)
+!> \param kp ...
+!> \param ri ...
+!> \param orb ...
+!> \param op ...
+!> \param op_range ...
+!> \param para_env ...
+!> \param c_mo (nao, nmo, nk)
+!> \param nlo ...
+!> \param c_lo (nao, nlo, nk)
+!> \param omega_q (naux, naux, nq) Hermitian
+!> \param rd_bar (naux, nlo, nq)
+!> \param spin 4 (closed shell, one orientation)
+!> \param max_memory [MB]
+!> \param grad (3, natom), accumulated (replicated on exit)
+! **************************************************************************************************
+   SUBROUTINE lrlosc_store_force(store, kp, ri, orb, op, op_range, para_env, c_mo, nlo, c_lo, omega_q, rd_bar, &
+                                 spin, max_memory, grad)
+      TYPE(lrlosc_store_type), INTENT(INOUT)             :: store
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
+      TYPE(lrlosc_basis_type), INTENT(IN)                :: ri, orb
+      TYPE(coulomb_operator_type), INTENT(IN)            :: op
+      REAL(KIND=dp), INTENT(IN)                          :: op_range
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+      COMPLEX(KIND=dp), DIMENSION(kp%nao, kp%nmo, kp%nk), &
+         INTENT(IN)                                      :: c_mo
+      INTEGER, INTENT(IN)                                :: nlo
+      COMPLEX(KIND=dp), DIMENSION(kp%nao, nlo, kp%nk), &
+         INTENT(IN)                                      :: c_lo
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: omega_q, rd_bar
+      REAL(KIND=dp), INTENT(IN)                          :: spin, max_memory
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT)      :: grad
+
+      CHARACTER(len=*), PARAMETER                        :: routineN = 'lrlosc_store_force'
+
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: tbuf, tp
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: dbar, tbar
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :) :: cbar
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :, :) :: zbar
+      INTEGER :: gj, gk, handle, i, ia, iat0, iat1, ic, icount, ig, ik, iP, ip0, ipair, iq, ir, it, iu, j, &
+         jcell, jk, jmu, jp, kcell, kl, knu, kr, l, m0, mu_n, mumax, nall, nao, natom, naux, ncell, ngrp, &
+         nk, nmyg, nocc, npair, nPs, nrep, nsg, ntr, nu0, nu_n, nvir, P0, P_n, Pa_s, Pb_s, pmax, r
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: grp_first, mygrp, order, slab_grp
+      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: cells, pairof, uall
+      REAL(KIND=dp)                                      :: bytes_per_p, rmax
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: cost, fac, grp_cost, load, slab_cost
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: gloc
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: rcell
+      REAL(KIND=dp), DIMENSION(3)                        :: rj, rk, rP
+
+      CALL timeset(routineN, handle)
+      natom = kp%natom
+      nk = kp%nk
+      nao = orb%nbf
+      naux = ri%nbf
+      nocc = kp%nocc
+      nvir = kp%nmo - nocc
+      ntr = store%ntr
+      nrep = store%nrep
+      npair = store%npair
+      CPASSERT(nao == kp%nao)
+      CPASSERT(store%naux == naux .AND. store%nlo == nlo)
+      IF (.NOT. ALL(store%g_id)) CALL cp_abort(__LOCATION__, &
+                                               "lrLOSC2 forces: the three-centre records must be in the reference gauge")
+      ALLOCATE (pairof(nk, nk))
+      DO ik = 1, nk
+         DO iq = 1, nk
+            pairof(ik, kp%kpq(ik, iq)) = ik + (iq - 1)*nk
+         END DO
+      END DO
+      rmax = MAXVAL(ri%radius) + MAXVAL(orb%radius) + op_range + &
+             2.0_dp*MAXVAL([(NORM2(kp%ratom(:, i)), i=1, natom)])
+      CALL lattice_cells(kp%hmat, rmax, cells)
+      ncell = SIZE(cells, 2)
+      CALL init_md_ftable(2*(ri%maxl + 2*orb%maxl) + 10)
+      mumax = MAXVAL(orb%nsgf)
+      pmax = MAXVAL(ri%nsgf)
+
+      ! units, costs and groups exactly as in lrlosc_store_build
+      ALLOCATE (rcell(3, natom, ncell))
+      DO jcell = 1, ncell
+         DO jmu = 1, natom
+            rcell(:, jmu, jcell) = kp%ratom(:, jmu) + MATMUL(kp%hmat, REAL(cells(:, jcell), dp))
+         END DO
+      END DO
+      DO i = 1, 2
+         nall = 0
+         DO iP = 1, natom
+            DO jmu = 1, natom
+               DO jcell = 1, ncell
+                  IF (NORM2(rcell(:, jmu, jcell) - kp%ratom(:, iP)) > ri%radius(iP) + orb%radius(jmu) + op_range) &
+                     CYCLE
+                  nall = nall + 1
+                  IF (i == 2) uall(:, nall) = [iP, jmu, jcell]
+               END DO
+            END DO
+         END DO
+         IF (i == 1) ALLOCATE (uall(3, MAX(nall, 1)), cost(MAX(nall, 1)))
+      END DO
+      DO iu = 1, nall
+         iP = uall(1, iu)
+         jmu = uall(2, iu)
+         jcell = uall(3, iu)
+         rj = rcell(:, jmu, jcell)
+         gj = (jmu - 1)*ncell + jcell
+         cost(iu) = 0.0_dp
+         DO knu = 1, natom
+            DO kcell = 1, ncell
+               IF ((knu - 1)*ncell + kcell < gj) CYCLE
+               rk = rcell(:, knu, kcell)
+               IF (NORM2(rk - rj) > orb%radius(jmu) + orb%radius(knu)) CYCLE
+               IF (NORM2(rk - kp%ratom(:, iP)) > ri%radius(iP) + orb%radius(knu) + op_range) CYCLE
+               cost(iu) = cost(iu) + REAL(orb%nsgf(jmu)*orb%nsgf(knu)*ri%nsgf(iP), dp)
+            END DO
+         END DO
+      END DO
+      DEALLOCATE (rcell)
+      ALLOCATE (grp_first(nall + 1), grp_cost(MAX(nall, 1)))
+      ngrp = 0
+      DO iu = 1, nall
+         IF (iu > 1) THEN
+            IF (ALL(uall(1:2, iu) == uall(1:2, iu - 1))) THEN
+               grp_cost(ngrp) = grp_cost(ngrp) + 300.0_dp*cost(iu)
+               CYCLE
+            END IF
+         END IF
+         ngrp = ngrp + 1
+         grp_first(ngrp) = iu
+         grp_cost(ngrp) = 300.0_dp*cost(iu) + 8.0_dp*REAL(orb%nsgf(uall(2, iu)), dp)*REAL(nao, dp)* &
+                          REAL(kp%nmo + nlo, dp)*REAL(ri%nsgf(uall(1, iu)), dp)*REAL(nk, dp)**2
+      END DO
+      grp_first(ngrp + 1) = nall + 1
+
+      bytes_per_p = 16.0_dp*(REAL(ntr, dp)*REAL(nrep, dp) + REAL(nlo, dp)*REAL(npair, dp))
+      ALLOCATE (zbar(mumax, nao, pmax, nk, nk), cbar(mumax, nao, pmax, nk))
+      ALLOCATE (slab_grp(MAX(ngrp, 1)), slab_cost(MAX(ngrp, 1)), order(MAX(ngrp, 1)), mygrp(MAX(ngrp, 1)), &
+                load(0:para_env%num_pe - 1), gloc(3, natom), tbuf(MAX(ntr, 1), naux), fac(MAX(ntr, 1)))
+      gloc = 0.0_dp
+      iat0 = 1
+      DO WHILE (iat0 <= natom)
+         iat1 = iat0
+         DO WHILE (iat1 < natom)
+            IF (REAL(ri%first(iat1 + 1) + ri%nsgf(iat1 + 1) - ri%first(iat0), dp)*bytes_per_p > &
+                max_memory*1.0E6_dp) EXIT
+            iat1 = iat1 + 1
+         END DO
+         Pa_s = ri%first(iat0)
+         Pb_s = ri%first(iat1) + ri%nsgf(iat1) - 1
+         nPs = Pb_s - Pa_s + 1
+         ALLOCATE (tbar(MAX(ntr, 1), nPs, MAX(nrep, 1)), dbar(nlo, nPs, npair), tp(MAX(ntr, 1), nPs))
+         tbar = z_zero
+         ! record adjoints of the slab on the owners of the pairs, folded onto the representatives
+         IF (ntr > 0) THEN
+            DO ipair = 1, npair
+               IF (store%owner(ipair) /= para_env%mepos) CYCLE
+               ik = MODULO(ipair - 1, nk) + 1
+               iq = (ipair - 1)/nk + 1
+               jk = kp%kpq(ik, iq)
+               CALL lrlosc_store_load_t(store, kp, ipair, tbuf)
+               CALL zgemm('N', 'T', ntr, nPs, naux, z_one, tbuf, ntr, omega_q(Pa_s, 1, iq), naux, z_zero, tp, ntr)
+               DO ia = 1, ntr
+                  i = MODULO(ia - 1, nocc) + 1
+                  j = (ia - 1)/nocc + 1
+                  fac(ia) = 2.0_dp*spin*kp%wkp(ik)/(kp%eps(nocc + j, jk) - kp%eps(i, ik))
+                  tp(ia, :) = fac(ia)*tp(ia, :)
+               END DO
+               r = store%rep(ipair)
+               ir = store%rep_index(r)
+               IF (r == ipair) THEN
+                  tbar(:, :, ir) = tbar(:, :, ir) + tp
+               ELSE
+                  tbar(:, :, ir) = tbar(:, :, ir) + CONJG(tp)
+               END IF
+            END DO
+            CALL para_env%sum(tbar)
+            DO ir = 1, nrep
+               IF (store%is_real(store%rep_list(ir))) tbar(:, :, ir) = CMPLX(REAL(tbar(:, :, ir), dp), 0.0_dp, KIND=dp)
+            END DO
+         END IF
+         DO ipair = 1, npair
+            ik = MODULO(ipair - 1, nk) + 1
+            iq = (ipair - 1)/nk + 1
+            dbar(:, :, ipair) = kp%wkp(ik)*TRANSPOSE(rd_bar(Pa_s:Pb_s, :, iq))
+         END DO
+         ! groups of the slab, longest-processing-time assignment
+         nsg = 0
+         DO ig = 1, ngrp
+            IF (uall(1, grp_first(ig)) < iat0 .OR. uall(1, grp_first(ig)) > iat1) CYCLE
+            nsg = nsg + 1
+            slab_grp(nsg) = ig
+            slab_cost(nsg) = grp_cost(ig)
+         END DO
+         IF (nsg > 0) CALL sort(slab_cost, nsg, order)
+         load = 0.0_dp
+         nmyg = 0
+         DO i = nsg, 1, -1
+            icount = MINLOC(load, 1) - 1
+            load(icount) = load(icount) + slab_cost(i)
+            IF (icount == para_env%mepos) THEN
+               nmyg = nmyg + 1
+               mygrp(nmyg) = slab_grp(order(i))
+            END IF
+         END DO
+
+!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP SHARED(nmyg, mygrp, grp_first, uall, cells, kp, ri, orb, op, op_range, tbar, dbar, nk, nao, natom, &
+!$OMP        ncell, c_mo, c_lo, nocc, nvir, nlo, store, Pa_s, zbar, cbar, mumax, pairof, gloc) &
+!$OMP PRIVATE(ig, iu, ic, iP, jmu, jcell, jp, knu, kcell, ik, jk, ipair, ir, it, kl, kr, l, m0, mu_n, &
+!$OMP         nu0, nu_n, P0, P_n, ip0, gj, gk, rP, rj, rk)
+         BLOCK
+            TYPE(coulomb_integral_context_type)          :: context
+            COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:)  :: phj, phk
+            COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :) :: clos, yb
+            REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)  :: gthr
+            REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :) :: gam
+            REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :, :) :: dblock
+            REAL(KIND=dp), DIMENSION(3)                  :: ga, gb
+            INTEGER                                      :: idir
+         CALL coulomb_integral_init(context, max_am_3c=MAX(ri%maxl, orb%maxl), derivative_order=1, &
+                                    library=library_libint)
+         ALLOCATE (phj(nk), phk(nk), yb(mumax, MAX(nvir, nocc, 1)), clos(mumax, nlo), gthr(3, natom))
+         gthr = 0.0_dp
+         DO ig = 1, nmyg
+            iu = grp_first(mygrp(ig))
+            iP = uall(1, iu)
+            jmu = uall(2, iu)
+            P0 = ri%first(iP)
+            P_n = ri%nsgf(iP)
+            ip0 = P0 - Pa_s + 1
+            m0 = orb%first(jmu)
+            mu_n = orb%nsgf(jmu)
+            rP = kp%ratom(:, iP)
+            ! Zbar(:, :, P, k', k) of the group: every block (kr, kl) is owned by one thread
+!$OMP DO SCHEDULE(DYNAMIC)
+            DO it = 1, nk*nk
+               kr = MODULO(it - 1, nk) + 1
+               kl = (it - 1)/nk + 1
+               zbar(:, :, :, kr, kl) = z_zero
+               DO jp = 1, P_n
+                  IF (nvir > 0) THEN
+                     ! first term of the representative (k, k') = (kl, kr)
+                     ipair = pairof(kl, kr)
+                     IF (store%rep(ipair) == ipair) THEN
+                        ir = store%rep_index(ipair)
+                        CALL zgemm('N', 'N', mu_n, nvir, nocc, z_one, c_mo(m0, 1, kl), nao, &
+                                   tbar(1, ip0 + jp - 1, ir), nocc, z_zero, yb, mumax)
+                        CALL zgemm('N', 'C', mu_n, nao, nvir, z_one, yb, mumax, c_mo(1, nocc + 1, kr), nao, &
+                                   z_one, zbar(1, 1, jp, kr, kl), mumax)
+                     END IF
+                     ! second (conjugated) half of the representative (k, k') = (kr, kl)
+                     ipair = pairof(kr, kl)
+                     IF (store%rep(ipair) == ipair) THEN
+                        ir = store%rep_index(ipair)
+                        CALL zgemm('N', 'C', mu_n, nocc, nvir, z_one, c_mo(m0, nocc + 1, kl), nao, &
+                                   tbar(1, ip0 + jp - 1, ir), nocc, z_zero, yb, mumax)
+                        CALL zgemm('N', 'C', mu_n, nao, nocc, z_one, yb, mumax, c_mo(1, 1, kr), nao, &
+                                   z_one, zbar(1, 1, jp, kr, kl), mumax)
+                     END IF
+                  END IF
+                  ! LO-diagonal records of the pairs (kl, kr) and, conjugated, (kr, kl)
+                  DO l = 1, nlo
+                     clos(1:mu_n, l) = c_lo(m0:m0 + mu_n - 1, l, kl)* &
+                                       (dbar(l, ip0 + jp - 1, pairof(kl, kr)) + &
+                                        CONJG(dbar(l, ip0 + jp - 1, pairof(kr, kl))))
+                  END DO
+                  CALL zgemm('N', 'C', mu_n, nao, nlo, z_one, clos, mumax, c_lo(1, 1, kr), nao, &
+                             z_one, zbar(1, 1, jp, kr, kl), mumax)
+               END DO
+            END DO
+!$OMP END DO
+            DO ic = iu, grp_first(mygrp(ig) + 1) - 1
+               jcell = uall(3, ic)
+               rj = kp%ratom(:, jmu) + MATMUL(kp%hmat, REAL(cells(:, jcell), dp))
+               gj = (jmu - 1)*ncell + jcell
+               DO ik = 1, nk
+                  phj(ik) = EXP(CMPLX(0.0_dp, -twopi*DOT_PRODUCT(kp%xkp(:, ik), REAL(cells(:, jcell), dp)), KIND=dp))
+               END DO
+               ! cbar(k') = sum_k conj(phj(k)) Zbar(k', k)
+!$OMP DO
+               DO kr = 1, nk
+                  cbar(:, :, :, kr) = z_zero
+                  DO kl = 1, nk
+                     cbar(:, :, :, kr) = cbar(:, :, :, kr) + CONJG(phj(kl))*zbar(:, :, :, kr, kl)
+                  END DO
+               END DO
+!$OMP END DO
+!$OMP DO SCHEDULE(DYNAMIC)
+               DO knu = 1, natom
+                  nu0 = orb%first(knu)
+                  nu_n = orb%nsgf(knu)
+                  DO kcell = 1, ncell
+                     gk = (knu - 1)*ncell + kcell
+                     IF (gk < gj) CYCLE
+                     rk = kp%ratom(:, knu) + MATMUL(kp%hmat, REAL(cells(:, kcell), dp))
+                     IF (NORM2(rk - rj) > orb%radius(jmu) + orb%radius(knu)) CYCLE
+                     IF (NORM2(rk - rP) > ri%radius(iP) + orb%radius(knu) + op_range) CYCLE
+                     ALLOCATE (gam(mu_n, nu_n, P_n), dblock(mu_n, nu_n, P_n, 3, 2))
+                     gam = 0.0_dp
+                     DO jk = 1, nk
+                        phk(jk) = EXP(CMPLX(0.0_dp, twopi*DOT_PRODUCT(kp%xkp(:, jk), REAL(cells(:, kcell), dp)), &
+                                            KIND=dp))
+                        gam = gam + REAL(phk(jk)*CONJG(cbar(1:mu_n, nu0:nu0 + nu_n - 1, 1:P_n, jk)), dp)
+                     END DO
+                     IF (gk == gj) gam = 0.5_dp*gam
+                     CALL contracted_3c_deriv(context, orb, orb, ri, jmu, knu, iP, rj, rk, rP, op, op_range, dblock)
+                     DO idir = 1, 3
+                        ga(idir) = SUM(gam*dblock(:, :, :, idir, 1))
+                        gb(idir) = SUM(gam*dblock(:, :, :, idir, 2))
+                     END DO
+                     gthr(:, jmu) = gthr(:, jmu) + ga
+                     gthr(:, knu) = gthr(:, knu) + gb
+                     gthr(:, iP) = gthr(:, iP) - ga - gb
+                     DEALLOCATE (gam, dblock)
+                  END DO
+               END DO
+!$OMP END DO
+            END DO
+         END DO
+!$OMP CRITICAL(lrlosc_3c_force_add)
+         gloc = gloc + gthr
+!$OMP END CRITICAL(lrlosc_3c_force_add)
+         DEALLOCATE (phj, phk, yb, clos, gthr)
+         CALL coulomb_integral_cleanup(context)
+         END BLOCK
+!$OMP END PARALLEL
+         DEALLOCATE (tbar, dbar, tp)
+         iat0 = iat1 + 1
+      END DO
+      CALL para_env%sum(gloc)
+      grad(:, :) = grad + gloc
+      DEALLOCATE (zbar, cbar, slab_grp, slab_cost, order, mygrp, load, gloc, tbuf, fac, uall, cost, grp_first, &
+                  grp_cost, cells, pairof)
+      CALL timestop(handle)
+   END SUBROUTINE lrlosc_store_force
+
+! **************************************************************************************************
+!> \brief Nuclear gradient of K = Re sum_q Tr[Mbar_q^H M_q + Vbar_q^H V_q] for the matrices of
+!>        lrlosc_coulomb_q (erfc lattice sums, optional overlap metric, reciprocal Ewald part)
+!> \param qs_env ...
+!> \param kp ...
+!> \param ri ...
+!> \param overlap_metric ...
+!> \param omega ...
+!> \param eps ...
+!> \param m_bar (naux, naux, nq)
+!> \param v_bar (naux, naux, nq)
+!> \param grad (3, natom), accumulated
+! **************************************************************************************************
+   SUBROUTINE lrlosc_coulomb_q_force(qs_env, kp, ri, overlap_metric, omega, eps, m_bar, v_bar, grad)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
+      TYPE(lrlosc_basis_type), INTENT(IN)                :: ri
+      LOGICAL, INTENT(IN)                                :: overlap_metric
+      REAL(KIND=dp), INTENT(IN)                          :: omega, eps
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: m_bar, v_bar
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT)      :: grad
+
+      CHARACTER(len=*), PARAMETER :: routineN = 'lrlosc_coulomb_q_force'
+
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: xbar
+      INTEGER                                            :: handle, nq
+      REAL(KIND=dp)                                      :: op_range
+      TYPE(coulomb_operator_type)                        :: op
+      TYPE(kpoint_type), POINTER                         :: qpoints
+
+      CALL timeset(routineN, handle)
+      nq = kp%nk
+      ALLOCATE (xbar(ri%nbf, ri%nbf, nq))
+      xbar(:, :, :) = v_bar
+      IF (.NOT. overlap_metric) xbar(:, :, :) = xbar + m_bar
+      CALL lrlosc_metric_operator(.FALSE., omega, eps, op, op_range)
+      CALL lrlosc_lattice_2c_force(qs_env, kp, ri, ri, lrlosc_op_coulomb, op, op_range, kp%xq, xbar, grad)
+      IF (overlap_metric) THEN
+         CALL lrlosc_metric_operator(.TRUE., omega, eps, op, op_range)
+         CALL lrlosc_lattice_2c_force(qs_env, kp, ri, ri, lrlosc_op_overlap, op, op_range, kp%xq, m_bar, grad)
+      END IF
+      DEALLOCATE (xbar)
+      NULLIFY (qpoints)
+      CALL kpoint_create(qpoints)
+      qpoints%nkp = nq
+      ALLOCATE (qpoints%xkp(3, nq), qpoints%wkp(nq))
+      qpoints%xkp(:, :) = kp%xq
+      qpoints%wkp(:) = 1.0_dp/REAL(nq, dp)
+      qpoints%nkp_grid = kp%mesh
+      CALL ewald_reciprocal_force(v_bar, qs_env, qpoints, 'RI_AUX', omega, grad)
+      CALL kpoint_release(qpoints)
+      CALL timestop(handle)
+   END SUBROUTINE lrlosc_coulomb_q_force
 
 END MODULE lrlosc_integrals

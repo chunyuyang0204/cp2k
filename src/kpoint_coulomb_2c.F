@@ -57,7 +57,7 @@ MODULE kpoint_coulomb_2c
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'kpoint_coulomb_2c'
 
    PUBLIC :: build_2c_coulomb_matrix_kp, build_2c_coulomb_matrix_kp_dense, &
-             add_ewald_reciprocal
+             add_ewald_reciprocal, ewald_reciprocal_force
 
 ! **************************************************************************************************
 
@@ -1279,6 +1279,88 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE add_ewald_reciprocal
+
+! **************************************************************************************************
+!> \brief Nuclear gradient of K = Re sum_q Tr[Vbar_q^H V_q] for the 3D reciprocal Ewald part of
+!>        add_ewald_reciprocal, V_q += sum_p c(p) f(p) f(p)^H with f_P(p) = exp(i p.R_A) phi_P(p):
+!>          dK/dR_A = 2 sum_q sum_p c(p) Re[ i p sum_{P on A} conj((Vbar_q f)_P) f_P ]  (Vbar Hermitian).
+!> \param V_bar (n_bf, n_bf, nq) replicated; its Hermitian part is used
+!> \param qs_env ...
+!> \param kpoints q points (xkp)
+!> \param basis_type ...
+!> \param omega ...
+!> \param grad (3, natom), accumulated; summed over the ranks
+! **************************************************************************************************
+   SUBROUTINE ewald_reciprocal_force(V_bar, qs_env, kpoints, basis_type, omega, grad)
+      COMPLEX(KIND=dp), INTENT(IN)                       :: V_bar(:, :, :)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(kpoint_type), POINTER                         :: kpoints
+      CHARACTER(LEN=*), INTENT(IN)                       :: basis_type
+      REAL(KIND=dp), INTENT(IN)                          :: omega
+      REAL(KIND=dp), INTENT(INOUT)                       :: grad(:, :)
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'ewald_reciprocal_force'
+
+      COMPLEX(KIND=dp), ALLOCATABLE                      :: f(:), u(:), vh(:, :)
+      INTEGER                                            :: bounds(3), handle, iat, idim, ikp, ix, iy, &
+                                                            iz, n_atom, n_bf
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: bf_end, bf_start
+      REAL(KIND=dp)                                      :: cutoff, p(3), p2, prefactor, q(3), &
+                                                            reciprocal(3, 3), w
+      REAL(KIND=dp), ALLOCATABLE                         :: gloc(:, :)
+      TYPE(cell_type), POINTER                           :: cell
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+      TYPE(particle_type), POINTER                       :: particles(:)
+      TYPE(qs_kind_type), POINTER                        :: qs_kinds(:)
+
+      CALL timeset(routineN, handle)
+      CALL get_qs_env(qs_env, cell=cell, para_env=para_env, particle_set=particles, qs_kind_set=qs_kinds)
+      CALL get_basis_sizes(qs_env, n_atom, basis_type, bf_start, bf_end, n_bf)
+      IF (COUNT(cell%perd /= 0) /= 3) CALL cp_abort(__LOCATION__, &
+                                                    "Reciprocal Ewald forces are implemented for 3D periodicity")
+      reciprocal = twopi*TRANSPOSE(cell%h_inv)
+      cutoff = 2.0_dp*omega*SQRT(ewald_tail_exponent + ewald_lmax_margin*basis_lmax(qs_kinds, basis_type))
+      ALLOCATE (gloc(3, n_atom))
+      gloc = 0.0_dp
+!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP          SHARED(V_bar, kpoints, para_env, cell, reciprocal, cutoff, omega, particles, qs_kinds, &
+!$OMP                 basis_type, bf_start, bf_end, n_bf, n_atom, gloc) &
+!$OMP          PRIVATE(ikp, q, idim, bounds, ix, iy, iz, p, p2, prefactor, f, u, vh, iat, w)
+      ALLOCATE (f(n_bf), u(n_bf), vh(n_bf, n_bf))
+!$OMP DO SCHEDULE(DYNAMIC) REDUCTION(+:gloc)
+      DO ikp = 1, SIZE(V_bar, 3)
+         IF (MODULO(ikp, para_env%num_pe) /= para_env%mepos) CYCLE
+         vh(:, :) = 0.5_dp*(V_bar(:, :, ikp) + CONJG(TRANSPOSE(V_bar(:, :, ikp))))
+         q = kpoints%xkp(:, ikp)
+         DO idim = 1, 3
+            bounds(idim) = CEILING(cutoff*NORM2(cell%hmat(:, idim))/twopi + ABS(q(idim)))
+         END DO
+         DO ix = -bounds(1), bounds(1)
+            DO iy = -bounds(2), bounds(2)
+               DO iz = -bounds(3), bounds(3)
+                  p = MATMUL(reciprocal, q + REAL([ix, iy, iz], dp))
+                  p2 = SUM(p*p)
+                  IF (p2 > cutoff**2 .OR. p2 <= 0.0_dp) CYCLE
+                  CALL gaussian_basis_fourier(p, particles, qs_kinds, cell, basis_type, bf_start, bf_end, f)
+                  prefactor = fourpi*EXP(-p2/(4.0_dp*omega**2))/(cell%deth*p2)
+                  CALL zgemv('N', n_bf, n_bf, z_one, vh, n_bf, f, 1, z_zero, u, 1)
+                  DO iat = 1, n_atom
+                     ! Re[i sum_P conj(u_P) f_P] = -Im[sum_P conj(u_P) f_P]
+                     w = -AIMAG(SUM(CONJG(u(bf_start(iat):bf_end(iat)))*f(bf_start(iat):bf_end(iat))))
+                     gloc(:, iat) = gloc(:, iat) + 2.0_dp*prefactor*w*p
+                  END DO
+               END DO
+            END DO
+         END DO
+      END DO
+!$OMP END DO
+      DEALLOCATE (f, u, vh)
+!$OMP END PARALLEL
+      CALL para_env%sum(gloc)
+      grad(:, 1:n_atom) = grad(:, 1:n_atom) + gloc
+      DEALLOCATE (gloc)
+      CALL timestop(handle)
+   END SUBROUTINE ewald_reciprocal_force
 
 ! **************************************************************************************************
 !> \brief Reciprocal 2D Ewald Coulomb matrix for any pair of periodic cell axes.

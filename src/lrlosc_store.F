@@ -60,7 +60,7 @@ MODULE lrlosc_store
       REAL(KIND=dp)                                      :: max_imag = 0.0_dp
    END TYPE lrlosc_store_type
 
-   PUBLIC :: lrlosc_tr_gauge, lrlosc_store_init, lrlosc_store_release, lrlosc_store_put_t, &
+   PUBLIC :: lrlosc_tr_gauge, lrlosc_tr_check, lrlosc_store_init, lrlosc_store_release, lrlosc_store_put_t, &
              lrlosc_store_load_t, lrlosc_store_add_gauge, lrlosc_store_reset_gauge, lrlosc_pair
 
 CONTAINS
@@ -193,6 +193,33 @@ CONTAINS
       DEALLOCATE (cnew, sc)
       CALL timestop(handle)
    END SUBROUTINE lrlosc_tr_gauge
+
+! **************************************************************************************************
+!> \brief Whether the MOs already are in the time-reversal gauge C(-k) = C(k)^* (nothing is changed;
+!>        used for frozen coefficients, which must not be re-orthonormalized in a new metric)
+!> \param kp ...
+!> \param ok ...
+! **************************************************************************************************
+   SUBROUTINE lrlosc_tr_check(kp, ok)
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
+      LOGICAL, INTENT(OUT)                               :: ok
+
+      INTEGER                                            :: ik, imk
+      REAL(KIND=dp)                                      :: big, dev
+
+      ok = .TRUE.
+      dev = 0.0_dp
+      big = MAXVAL(ABS(kp%c))
+      DO ik = 1, kp%nk
+         imk = lrlosc_mesh_index(kp%xkp, -kp%xkp(:, ik))
+         IF (imk < 1) THEN
+            ok = .FALSE.
+            RETURN
+         END IF
+         dev = MAX(dev, MAXVAL(ABS(kp%c(:, :, imk) - CONJG(kp%c(:, :, ik)))))
+      END DO
+      ok = dev <= 1.0E-12_dp*big
+   END SUBROUTINE lrlosc_tr_check
 
 ! **************************************************************************************************
 !> \brief Pair bookkeeping, class ownership and storage of the records owned by this rank

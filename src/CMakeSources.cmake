@@ -383,6 +383,7 @@ list(
   lrlosc_curvature.F
   lrlosc_forces.F
   lrlosc_integrals.F
+  lrlosc_kappa_grad.F
   lrlosc_kp_data.F
   lrlosc_linalg.F
   lrlosc_localization.F

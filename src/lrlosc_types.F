@@ -101,6 +101,10 @@ MODULE lrlosc_types
       REAL(KIND=dp)                               :: inner_eps_grad = 1.0E-5_dp
       ! nuclear forces: keep only the explicit terms of self-localized LOs / computed curvature
       LOGICAL                                     :: force_neglect_response = .FALSE.
+      ! debug: frozen MO/LO coefficients (no orthonormalization) and the curvature gradient check
+      CHARACTER(LEN=default_path_length)          :: frozen_state_write = "", frozen_state_read = ""
+      LOGICAL                                     :: debug_kappa_gradient = .FALSE.
+      INTEGER                                     :: debug_kappa_part = 0
    END TYPE lrlosc_control_type
 
    ! **************************************************************************************************

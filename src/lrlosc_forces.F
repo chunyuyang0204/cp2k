@@ -14,13 +14,15 @@
 !>          dE/dR = dE_DFA/dR|_P - sum_k w_k Tr[(W_k - A_k) dS_k/dR] + (responses of C_lo, kappa),
 !>        with W_k = C f eps C^H from the eigenpairs of the full F and the explicit metric term
 !>          A_k = P S Q + Q S P                                    (S inside Lambda)
-!>              + c_ref Z c_ref^H                                  (LO_FILE_READ: C_lo = c_ref G^-1/2)
+!>              + c_ref Z c_ref^H     (orthonormal LOs: C_lo = c_ref G^-1/2; c_ref = C_lo, G = 1 when
+!>                                     the LOs are not read from a file)
 !>        where G = c_ref^H S c_ref = U g U^H, Y = c_ref^H S P S c_ref, B = Y G^-1/2 V + V G^-1/2 Y and
 !>        Z = U [(U^H B U) o D] U^H with the divided differences D_ij of g^-1/2. A is subtracted
 !>        from W(k) before the inverse Bloch transform, so the Quickstep overlap derivatives (forces
 !>        of matrix_w_kp) give the complete metric term; the DFA part is the regular force of P.
 !>        LO_FILE_READ + KAPPA_FILE_READ make C_lo(R) and kappa_R explicit: the force is exact.
-!>        Self-localized LOs and a computed curvature add responses that are not implemented yet.
+!>        Self-localized LOs add their unitary rotations dC_lo = C_lo X (X anti-Hermitian) and a computed
+!>        curvature its response; both are not implemented yet (FORCE_NEGLECT_RESPONSE drops them).
 !> \par History
 !>       2026.11 created
 ! **************************************************************************************************
@@ -181,8 +183,15 @@ CONTAINS
          CALL zmm('N', 'N', kp%s(:, :, ik), qmat, t1)
          CALL zmm('N', 'N', pmat, t1, amat)
          amat(:, :) = amat + CONJG(TRANSPOSE(amat))
-         IF (ALLOCATED(lo%c_ref)) CALL file_metric_term(kp%s(:, :, ik), pmat, lo%c_ref(:, :, ik), &
-                                                        lo%c_lo(:, :, ik), vk(:, :, ik), amat, lo_err)
+         ! orthonormality of the LOs: the metric part of dC_lo is explicit for any parametrization;
+         ! self-localized LOs use c_ref = C_lo (G = 1), leaving only their unitary rotations as response
+         IF (ALLOCATED(lo%c_ref)) THEN
+            CALL file_metric_term(kp%s(:, :, ik), pmat, lo%c_ref(:, :, ik), lo%c_lo(:, :, ik), &
+                                  vk(:, :, ik), amat, lo_err)
+         ELSE
+            CALL file_metric_term(kp%s(:, :, ik), pmat, lo%c_lo(:, :, ik), lo%c_lo(:, :, ik), &
+                                  vk(:, :, ik), amat, lo_err)
+         END IF
          amax = MAX(amax, MAXVAL(ABS(amat)))
          wk(:, :) = wk - amat
          wk(:, :) = 0.5_dp*(wk + CONJG(TRANSPOSE(wk)))
@@ -200,8 +209,7 @@ CONTAINS
       CALL para_env%max(lo_err)
       IF (unit_nr > 0) THEN
          WRITE (unit_nr, '(T3,A,T56,ES25.6)') "LRLOSC| forces: max |A(k)| of the lrLOSC metric term", amax
-         IF (ALLOCATED(lo%c_ref)) WRITE (unit_nr, '(T3,A,T56,ES25.6)') &
-            "LRLOSC| forces: max |C_lo - c_ref G^-1/2| (LO file)", lo_err
+         WRITE (unit_nr, '(T3,A,T56,ES25.6)') "LRLOSC| forces: max |C_lo - c_ref G^-1/2|", lo_err
       END IF
       IF (use_real_wfn .AND. imag_max > 1.0E-8_dp) CALL cp_abort(__LOCATION__, &
          "lrLOSC2 forces: complex W(k) on a real-wavefunction k-point set")

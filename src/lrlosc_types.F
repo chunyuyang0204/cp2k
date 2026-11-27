@@ -30,6 +30,10 @@ MODULE lrlosc_types
 
    INTEGER, PARAMETER, PUBLIC :: lrlosc_loc_separate = 1, &
                                  lrlosc_loc_joint = 2
+   ! phase conventions: largest parent-MO entry (lib_lrLOSC) or largest AO coefficient
+   INTEGER, PARAMETER, PUBLIC :: lrlosc_gauge_none = 0, &
+                                 lrlosc_gauge_mo_pivot = 1, &
+                                 lrlosc_gauge_ao_pivot = 2
    INTEGER, PARAMETER, PUBLIC :: lrlosc_guess_identity = 1, &
                                  lrlosc_guess_random = 2, &
                                  lrlosc_guess_file = 3
@@ -107,6 +111,11 @@ MODULE lrlosc_types
       INTEGER                                     :: debug_kappa_part = 0
       ! debug: localize the frozen MOs again (FROZEN_STATE_READ) and check the localization adjoint
       LOGICAL                                     :: frozen_relocalize = .FALSE., debug_loc_gradient = .FALSE.
+      ! debug: multiply the parent MOs by fixed phases exp(i (1.3 n + 2.1 k)) (MO-gauge dependence)
+      LOGICAL                                     :: debug_mo_phase = .FALSE.
+      ! per-k phase of the frozen-complement LOs; gauge of the parent MOs (MO_GAUGE)
+      INTEGER                                     :: complement_phase = lrlosc_gauge_mo_pivot
+      INTEGER                                     :: mo_gauge = lrlosc_gauge_none
    END TYPE lrlosc_control_type
 
    ! **************************************************************************************************

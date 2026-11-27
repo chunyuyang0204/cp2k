@@ -39,6 +39,7 @@ MODULE lrlosc_loc_grad
                                               lrlosc_loc_blocks,&
                                               lrlosc_loc_space
    USE lrlosc_types,                    ONLY: lrlosc_control_type,&
+                                              lrlosc_gauge_ao_pivot,&
                                               lrlosc_kp_release,&
                                               lrlosc_kp_type,&
                                               lrlosc_lo_type
@@ -124,7 +125,7 @@ CONTAINS
       END DO
       CALL lrlosc_iao_coefficients(kpl, smin, som, iao)
       ALLOCATE (w(niao, nmo, nk), b(nmo, nact, nk), fr(nmo, MAX(nfroz, 1), nk))
-      CALL lrlosc_loc_space(kpl, iao, 1.0E10_dp, w, b, fr)
+      CALL lrlosc_loc_space(kpl, iao, 1.0E10_dp, w, b, fr, ctrl%complement_phase == lrlosc_gauge_ao_pivot)
       CALL lrlosc_loc_blocks(ctrl, nocc, nact, nblock, blocks)
 
       ! unsorted full(k) and its adjoint full_bar = C^H clo_bar (C_lo(:, j) = C full(:, order(j)))
@@ -175,7 +176,11 @@ CONTAINS
          IF (nfroz > 0) THEN
             y(:, :) = fr(nocc + 1:nmo, 1:nfroz, ik)
             fbar(:, :) = fullbar(nocc + 1:nmo, nact + 1:nmo, ik)
-            CALL complement_adjoint(y, kpl%eps(nocc + 1:nmo, ik), pproj, fbar, pibar)
+            IF (ctrl%complement_phase == lrlosc_gauge_ao_pivot) THEN
+               CALL complement_adjoint(y, kpl%eps(nocc + 1:nmo, ik), pproj, fbar, pibar, kpl%c(:, nocc + 1:nmo, ik))
+            ELSE
+               CALL complement_adjoint(y, kpl%eps(nocc + 1:nmo, ik), pproj, fbar, pibar)
+            END IF
          END IF
          ! M = C_vir^H S IAO (nvir, niao): dPi = (1 - Pi) dM M^+ + h.c.,
          ! Mbar = (1 - Pi)(Pibar + Pibar^H) (M^+)^H, (M^+)^H = B_v (B_v^H M M^H B_v)^-1 B_v^H M
@@ -238,18 +243,24 @@ CONTAINS
 !>        Y^H e Y = diag(lambda), largest entry of each column real positive) with respect to Pi:
 !>          dy_j = -Pi dPi y_j + sum_{l/=j} y_l c_lj + i beta_j y_j,
 !>          c_lj = -(y_l^H dPi Pi e y_j + y_l^H e Pi dPi y_j)/(lambda_j - lambda_l),
-!>          beta_j = -Im(dy0_j(imax))/y_j(imax).
+!>          beta_j = -Im(dy0_j(imax))/y_j(imax)  (MO pivot), or with cvir for the AO pivot
+!>          beta_j = -Im((cvir dy0_j)(imax))/(cvir y_j)(imax).
 !> \param y (nvir, nf)
 !> \param e virtual energies
 !> \param pproj Pi (nvir, nvir)
 !> \param ybar (nvir, nf), overwritten
 !> \param pibar accumulated
+!> \param cvir AO coefficients of the virtual MOs (nao, nvir): phase fixed on the largest AO coefficient
 ! **************************************************************************************************
-   SUBROUTINE complement_adjoint(y, e, pproj, ybar, pibar)
+   SUBROUTINE complement_adjoint(y, e, pproj, ybar, pibar, cvir)
       COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(IN)      :: y
       REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: e
       COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(IN)      :: pproj
       COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(INOUT)   :: ybar, pibar
+      COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(IN), &
+         OPTIONAL                                        :: cvir
+
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: phi
 
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: ey, f, pe, t1
       INTEGER                                            :: imax, j, l, nf, nv
@@ -264,12 +275,22 @@ CONTAINS
          lam(j) = REAL(DOT_PRODUCT(y(:, j), ey(:, j)), dp)
       END DO
       scale = MAX(MAXVAL(ABS(e)), 1.0_dp)
-      ! phase fix: ybar_j += i omega_j e_imax, omega_j = Im(ybar_j^H y_j)/y_j(imax)
+      ! phase fix: ybar_j += i omega_j e_imax, omega_j = Im(ybar_j^H y_j)/y_j(imax); with the AO pivot
+      ! phi = cvir y: ybar_j += i omega_j conj(cvir(imax, :)), omega_j = Im(ybar_j^H y_j)/phi_j(imax)
+      IF (PRESENT(cvir)) ALLOCATE (phi(SIZE(cvir, 1)))
       DO j = 1, nf
-         imax = MAXLOC(ABS(y(:, j)), 1)
-         omega = AIMAG(DOT_PRODUCT(ybar(:, j), y(:, j)))/REAL(y(imax, j), dp)
-         ybar(imax, j) = ybar(imax, j) + CMPLX(0.0_dp, omega, KIND=dp)
+         IF (PRESENT(cvir)) THEN
+            phi(:) = MATMUL(cvir, y(:, j))
+            imax = MAXLOC(ABS(phi), 1)
+            omega = AIMAG(DOT_PRODUCT(ybar(:, j), y(:, j)))/REAL(phi(imax), dp)
+            ybar(:, j) = ybar(:, j) + CMPLX(0.0_dp, omega, KIND=dp)*CONJG(cvir(imax, :))
+         ELSE
+            imax = MAXLOC(ABS(y(:, j)), 1)
+            omega = AIMAG(DOT_PRODUCT(ybar(:, j), y(:, j)))/REAL(y(imax, j), dp)
+            ybar(imax, j) = ybar(imax, j) + CMPLX(0.0_dp, omega, KIND=dp)
+         END IF
       END DO
+      IF (PRESENT(cvir)) DEALLOCATE (phi)
       ! rotations within the complement: K_lj = (y_l^H ybar_j)/(lambda_j - lambda_l)
       CALL zmm('C', 'N', y, ybar, f)
       DO j = 1, nf

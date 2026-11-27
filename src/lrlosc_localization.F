@@ -31,6 +31,7 @@ MODULE lrlosc_localization
                                               z_zero,&
                                               zmm
    USE lrlosc_types,                    ONLY: lrlosc_control_type,&
+                                              lrlosc_gauge_ao_pivot,&
                                               lrlosc_guess_random,&
                                               lrlosc_kp_type,&
                                               lrlosc_lo_type,&
@@ -165,7 +166,8 @@ CONTAINS
          "lrLOSC2: IAO dimension must lie between nocc and nmo")
 
       ALLOCATE (w(niao, nmo, nk), b(nmo, nact, nk), fr(nmo, MAX(nfroz, 1), nk))
-      CALL lrlosc_loc_space(kp, iao, MERGE(1.0E-2_dp, 1.0E-6_dp, ctrl%frozen_relocalize), w, b, fr)
+      CALL lrlosc_loc_space(kp, iao, MERGE(1.0E-2_dp, 1.0E-6_dp, ctrl%frozen_relocalize), w, b, fr, &
+                            ctrl%complement_phase == lrlosc_gauge_ao_pivot)
       CALL lrlosc_loc_blocks(ctrl, nocc, nact, nblock, blocks)
 
       ALLOCATE (full(nmo, nmo, nk))
@@ -240,16 +242,22 @@ CONTAINS
 !> \param w (niao, nmo, nk)
 !> \param b active columns (nmo, niao, nk): [occupied | VVO]
 !> \param fr frozen complement (nmo, max(nfroz, 1), nk)
+!> \param ao_pivot phase of each complement LO from its largest AO coefficient (default: largest
+!>        parent-MO entry, as lib_lrLOSC)
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_loc_space(kp, iao, cov_tol, w, b, fr)
+   SUBROUTINE lrlosc_loc_space(kp, iao, cov_tol, w, b, fr, ao_pivot)
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: iao
       REAL(KIND=dp), INTENT(IN)                          :: cov_tol
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)  :: w, b, fr
+      LOGICAL, INTENT(IN), OPTIONAL                      :: ao_pivot
 
+      COMPLEX(KIND=dp)                                   :: pivot
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: phi
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: av, cov, left, sc, tmp
-      INTEGER                                            :: i, ik, nact, nfroz, niao, nk, nmo, nocc, &
-                                                            nvir, nvvo
+      INTEGER                                            :: i, ik, imax, nact, nfroz, niao, nk, nmo, &
+                                                            nocc, nvir, nvvo
+      LOGICAL                                            :: my_ao
 
       nk = kp%nk
       nmo = kp%nmo
@@ -259,7 +267,9 @@ CONTAINS
       nvvo = niao - nocc
       nact = niao
       nfroz = nmo - nact
-      ALLOCATE (sc(kp%nao, nmo))
+      my_ao = .FALSE.
+      IF (PRESENT(ao_pivot)) my_ao = ao_pivot
+      ALLOCATE (sc(kp%nao, nmo), phi(kp%nao))
       DO ik = 1, nk
          CALL zmm('N', 'N', kp%s(:, :, ik), kp%c(:, :, ik), sc)
          CALL zmm('C', 'N', iao(:, :, ik), sc, w(:, :, ik))
@@ -279,8 +289,16 @@ CONTAINS
          IF (nfroz > 0) CALL semicanonical(left(:, nvvo + 1:nvir), kp%eps(nocc + 1:nmo, ik))
          b(nocc + 1:nmo, nocc + 1:nact, ik) = left(:, 1:nvvo)
          IF (nfroz > 0) fr(nocc + 1:nmo, 1:nfroz, ik) = left(:, nvvo + 1:nvir)
+         IF (my_ao) THEN
+            DO i = 1, nfroz
+               phi(:) = MATMUL(kp%c(:, nocc + 1:nmo, ik), fr(nocc + 1:nmo, i, ik))
+               imax = MAXLOC(ABS(phi), 1)
+               pivot = phi(imax)
+               fr(:, i, ik) = fr(:, i, ik)*CONJG(pivot)/ABS(pivot)
+            END DO
+         END IF
       END DO
-      DEALLOCATE (av, left)
+      DEALLOCATE (av, left, phi)
 
       ! coverage of the active space by the IAOs
       ALLOCATE (cov(niao, nact), tmp(nact, nact))

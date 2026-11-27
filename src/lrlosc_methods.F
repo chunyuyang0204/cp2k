@@ -56,6 +56,7 @@ MODULE lrlosc_methods
         lrlosc_control_type, lrlosc_guess_identity, lrlosc_head_gb, lrlosc_kappa_release, &
         lrlosc_kappa_type, lrlosc_kp_release, lrlosc_kp_type, lrlosc_lo_release, lrlosc_lo_type, &
         lrlosc_metric_overlap, lrlosc_xc_grid_atomic, lrlosc_xc_grid_auto, lrlosc_xc_grid_pw, &
+        lrlosc_gauge_ao_pivot, &
         lrlosc_diel_input, lrlosc_diel_parent_rpa
    USE lrlosc_scf,                      ONLY: lrlosc_commit_orbitals,&
                                               lrlosc_density_scf
@@ -161,6 +162,24 @@ CONTAINS
 
       ! 1. parent data and basis checks
       CALL lrlosc_collect_kp_data(qs_env, kp, unit_nr)
+      IF (ctrl%debug_mo_phase) THEN
+         DO ik = 1, kp%nk
+            DO n = 1, kp%nmo
+               kp%c(:, n, ik) = kp%c(:, n, ik)*EXP(CMPLX(0.0_dp, 1.3_dp*n + 2.1_dp*ik, KIND=dp))
+            END DO
+         END DO
+         IF (unit_nr > 0) WRITE (unit_nr, '(T3,A)') "LRLOSC| debug: parent MO phases changed"
+      END IF
+      IF (ctrl%mo_gauge == lrlosc_gauge_ao_pivot) THEN
+         ! largest AO coefficient of every MO real positive
+         DO ik = 1, kp%nk
+            DO n = 1, kp%nmo
+               i = MAXLOC(ABS(kp%c(:, n, ik)), 1)
+               kp%c(:, n, ik) = kp%c(:, n, ik)*CONJG(kp%c(i, n, ik))/ABS(kp%c(i, n, ik))
+            END DO
+         END DO
+         IF (unit_nr > 0) WRITE (unit_nr, '(T3,A)') "LRLOSC| parent MO gauge: largest AO coefficient real"
+      END IF
       IF (calc_forces) THEN
          IF (ctrl%scf_mode /= 1) CALL cp_abort(__LOCATION__, &
             "lrLOSC2: nuclear forces are implemented for SCF 1 only")
@@ -676,6 +695,9 @@ CONTAINS
       CALL section_vals_val_get(section, "DEBUG_KAPPA_PART", i_val=ctrl%debug_kappa_part)
       CALL section_vals_val_get(section, "FROZEN_STATE_RELOCALIZE", l_val=ctrl%frozen_relocalize)
       CALL section_vals_val_get(section, "DEBUG_LOC_GRADIENT", l_val=ctrl%debug_loc_gradient)
+      CALL section_vals_val_get(section, "DEBUG_MO_PHASE", l_val=ctrl%debug_mo_phase)
+      CALL section_vals_val_get(section, "COMPLEMENT_PHASE", i_val=ctrl%complement_phase)
+      CALL section_vals_val_get(section, "MO_GAUGE", i_val=ctrl%mo_gauge)
       IF (ctrl%frozen_relocalize .AND. LEN_TRIM(ctrl%frozen_state_read) == 0) &
          CPABORT("lrLOSC2: FROZEN_STATE_RELOCALIZE needs FROZEN_STATE_READ")
       IF (ctrl%debug_loc_gradient .AND. .NOT. ctrl%frozen_relocalize) &

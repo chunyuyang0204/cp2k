@@ -29,6 +29,9 @@ MODULE input_cp2k_lrlosc
                                               lrlosc_guess_random,&
                                               lrlosc_head_gb,&
                                               lrlosc_head_none,&
+                                              lrlosc_gauge_ao_pivot,&
+                                              lrlosc_gauge_mo_pivot,&
+                                              lrlosc_gauge_none,&
                                               lrlosc_loc_joint,&
                                               lrlosc_loc_separate,&
                                               lrlosc_metric_overlap,&
@@ -74,6 +77,27 @@ CONTAINS
                           enum_i_vals=[lrlosc_loc_separate, lrlosc_loc_joint], &
                           enum_desc=s2a("Independent occupied and VVO blocks (bulk default)", &
                                         "One occupied+VVO block"))
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="COMPLEMENT_PHASE", &
+                          description="Per-k phase of the frozen virtual-complement LOs. MO_PIVOT makes the "// &
+                          "largest parent-MO entry real positive (lib_lrLOSC; depends on the arbitrary phases "// &
+                          "of the k-point MOs), AO_PIVOT the largest AO coefficient (independent of the MO gauge).", &
+                          usage="COMPLEMENT_PHASE AO_PIVOT", default_i_val=lrlosc_gauge_mo_pivot, &
+                          enum_c_vals=s2a("MO_PIVOT", "AO_PIVOT"), &
+                          enum_i_vals=[lrlosc_gauge_mo_pivot, lrlosc_gauge_ao_pivot], &
+                          enum_desc=s2a("Largest parent-MO entry (lib_lrLOSC)", "Largest AO coefficient"))
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="MO_GAUGE", &
+                          description="Phase convention imposed on the parent k-point MOs before the "// &
+                          "localization. AO_PIVOT makes the largest AO coefficient of every MO real positive.", &
+                          usage="MO_GAUGE AO_PIVOT", default_i_val=lrlosc_gauge_none, &
+                          enum_c_vals=s2a("NONE", "AO_PIVOT"), &
+                          enum_i_vals=[lrlosc_gauge_none, lrlosc_gauge_ao_pivot], &
+                          enum_desc=s2a("Phases of the eigensolver", "Largest AO coefficient real positive"))
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
@@ -406,6 +430,13 @@ CONTAINS
                           description="Debug: print L = sum_i g_i |sum_k t_ik^H C_lo(k)_i|^2 for fixed g, t and "// &
                           "its nuclear gradient through the localization at frozen MOs (FROZEN_STATE_RELOCALIZE).", &
                           usage="DEBUG_LOC_GRADIENT T", default_l_val=.FALSE., lone_keyword_l_val=.TRUE.)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="DEBUG_MO_PHASE", &
+                          description="Debug: multiply the parent MOs by fixed phases exp(i (1.3 n + 2.1 k)) "// &
+                          "to test the dependence of the results on the MO gauge.", &
+                          usage="DEBUG_MO_PHASE T", default_l_val=.FALSE., lone_keyword_l_val=.TRUE.)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 

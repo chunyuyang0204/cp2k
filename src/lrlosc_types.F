@@ -105,6 +105,8 @@ MODULE lrlosc_types
       CHARACTER(LEN=default_path_length)          :: frozen_state_write = "", frozen_state_read = ""
       LOGICAL                                     :: debug_kappa_gradient = .FALSE.
       INTEGER                                     :: debug_kappa_part = 0
+      ! debug: localize the frozen MOs again (FROZEN_STATE_READ) and check the localization adjoint
+      LOGICAL                                     :: frozen_relocalize = .FALSE., debug_loc_gradient = .FALSE.
    END TYPE lrlosc_control_type
 
    ! **************************************************************************************************
@@ -143,6 +145,8 @@ MODULE lrlosc_types
       ! LO_FILE_READ: the coefficients of the file, C_lo = c_ref (c_ref^H S c_ref)^-1/2 for nmo = nao
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :) :: c_ref
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)    :: mean_energy
+      ! self-localized LOs: column j of C_lo is unsorted column order(j) of C [B U | frozen]
+      INTEGER, ALLOCATABLE, DIMENSION(:)          :: order
       REAL(KIND=dp)                               :: objective_occ = 0.0_dp, objective_vir = 0.0_dp
    END TYPE lrlosc_lo_type
 
@@ -193,6 +197,7 @@ CONTAINS
       IF (ALLOCATED(lo%lo2co)) DEALLOCATE (lo%lo2co)
       IF (ALLOCATED(lo%c_ref)) DEALLOCATE (lo%c_ref)
       IF (ALLOCATED(lo%mean_energy)) DEALLOCATE (lo%mean_energy)
+      IF (ALLOCATED(lo%order)) DEALLOCATE (lo%order)
    END SUBROUTINE lrlosc_lo_release
 
 ! **************************************************************************************************

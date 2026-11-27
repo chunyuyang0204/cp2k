@@ -42,6 +42,7 @@ MODULE lrlosc_methods
                                               lrlosc_store_build
    USE lrlosc_forces,                   ONLY: lrlosc_relaxed_state
    USE lrlosc_kappa_grad,               ONLY: lrlosc_debug_kappa_gradient
+   USE lrlosc_loc_grad,                 ONLY: lrlosc_debug_loc_gradient
    USE lrlosc_kp_data,                  ONLY: lrlosc_collect_kp_data,&
                                               lrlosc_mesh_index
    USE lrlosc_linalg,                   ONLY: herm_eig,&
@@ -233,7 +234,9 @@ CONTAINS
          CALL read_lo_file(ctrl%lo_file_read, kp, lo, para_env)
          IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,A)') "LRLOSC| localized orbitals read from ", &
             TRIM(ctrl%lo_file_read)
-      ELSE
+      END IF
+      IF ((LEN_TRIM(ctrl%frozen_state_read) == 0 .AND. LEN_TRIM(ctrl%lo_file_read) == 0) .OR. &
+          ctrl%frozen_relocalize) THEN
          CALL lrlosc_basis_init(qs_env, "MIN", minb)
          ALLOCATE (smin(minb%nbf, minb%nbf, kp%nk), som(kp%nao, minb%nbf, kp%nk), &
                    iao(kp%nao, minb%nbf, kp%nk), iao_atom(minb%nbf))
@@ -247,6 +250,7 @@ CONTAINS
          CALL lrlosc_localize(kp, ctrl, iao, iao_atom, lo, unit_nr)
          DEALLOCATE (smin, som, iao, iao_atom)
          CALL lrlosc_basis_release(minb)
+         IF (ctrl%debug_loc_gradient) CALL lrlosc_debug_loc_gradient(qs_env, kp, ctrl, lo, orb, unit_nr)
       END IF
       IF (LEN_TRIM(ctrl%lo_file_write) > 0) CALL write_lo_file(ctrl%lo_file_write, kp, lo, para_env)
 
@@ -640,6 +644,12 @@ CONTAINS
       ctrl%frozen_state_read = cval
       CALL section_vals_val_get(section, "DEBUG_KAPPA_GRADIENT", l_val=ctrl%debug_kappa_gradient)
       CALL section_vals_val_get(section, "DEBUG_KAPPA_PART", i_val=ctrl%debug_kappa_part)
+      CALL section_vals_val_get(section, "FROZEN_STATE_RELOCALIZE", l_val=ctrl%frozen_relocalize)
+      CALL section_vals_val_get(section, "DEBUG_LOC_GRADIENT", l_val=ctrl%debug_loc_gradient)
+      IF (ctrl%frozen_relocalize .AND. LEN_TRIM(ctrl%frozen_state_read) == 0) &
+         CPABORT("lrLOSC2: FROZEN_STATE_RELOCALIZE needs FROZEN_STATE_READ")
+      IF (ctrl%debug_loc_gradient .AND. .NOT. ctrl%frozen_relocalize) &
+         CPABORT("lrLOSC2: DEBUG_LOC_GRADIENT needs FROZEN_STATE_RELOCALIZE")
       IF (ctrl%scf_mode < 0 .OR. ctrl%scf_mode > 5) &
          CPABORT("lrLOSC2: SCF must be 0 (post-SCF), 1, 2, 3, 4 or 5")
       IF (ctrl%scf_max_iter < 1 .OR. ctrl%inner_max_iter < 1 .OR. ctrl%inner_ndiis < 1) &

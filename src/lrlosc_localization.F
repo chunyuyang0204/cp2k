@@ -49,7 +49,9 @@ MODULE lrlosc_localization
    ! **************************************************************************************************
    TYPE loc_problem_type
       INTEGER                                            :: nk = 0, n = 0, niao = 0, nr = 0, natom = 0
-      REAL(KIND=dp)                                      :: ce = 0.0_dp, eta = 0.0_dp
+      REAL(KIND=dp)                                      :: ce = 0.0_dp, eta = 0.0_dp, shift = 0.0_dp
+      ! exp(2 pi i k.R_r)/Nk (nr, nk)
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: phase
       ! factors f((r-1)*niao + a, i, k) = exp(2 pi i k.R_r)/Nk A_k(a, i)
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: f
       ! centred energy moments in the block basis
@@ -57,7 +59,8 @@ MODULE lrlosc_localization
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: iao_atom
    END TYPE loc_problem_type
 
-   PUBLIC :: lrlosc_localize, lrlosc_iao_coefficients
+   PUBLIC :: lrlosc_localize, lrlosc_iao_coefficients, lrlosc_loc_space, lrlosc_loc_blocks, &
+             lrlosc_loc_block_response
 
 CONTAINS
 
@@ -138,9 +141,8 @@ CONTAINS
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'lrlosc_localize'
 
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: av, cov, left, sc, tmp
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: b, fr, full, u, w
-      INTEGER                                            :: c0, c1, handle, i, iblock, ik, j, nact, &
+      INTEGER                                            :: c0, c1, handle, i, iblock, ik, nact, &
                                                             nblock, nfroz, niao, nk, nmo, nocc, &
                                                             nvir, nvvo
       INTEGER(KIND=int_8)                                :: seed
@@ -162,51 +164,9 @@ CONTAINS
       IF (nvvo < 0 .OR. nvvo > nvir) CALL cp_abort(__LOCATION__, &
          "lrLOSC2: IAO dimension must lie between nocc and nmo")
 
-      ! W_k = IAO^H S C (niao, nmo)
-      ALLOCATE (w(niao, nmo, nk), sc(kp%nao, nmo))
-      DO ik = 1, nk
-         CALL zmm('N', 'N', kp%s(:, :, ik), kp%c(:, :, ik), sc)
-         CALL zmm('C', 'N', iao(:, :, ik), sc, w(:, :, ik))
-      END DO
-      DEALLOCATE (sc)
-
-      ! VVO: left singular vectors of C_vir^H S IAO, semicanonical in each subspace
-      ALLOCATE (b(nmo, nact, nk), fr(nmo, MAX(nfroz, 1), nk), av(nvir, niao), left(nvir, nvir))
-      b = z_zero
-      fr = z_zero
-      DO ik = 1, nk
-         DO i = 1, nocc
-            b(i, i, ik) = z_one
-         END DO
-         av(:, :) = CONJG(TRANSPOSE(w(:, nocc + 1:nmo, ik)))
-         CALL svd_left(av, left)
-         CALL semicanonical(left(:, 1:nvvo), kp%eps(nocc + 1:nmo, ik))
-         IF (nfroz > 0) CALL semicanonical(left(:, nvvo + 1:nvir), kp%eps(nocc + 1:nmo, ik))
-         b(nocc + 1:nmo, nocc + 1:nact, ik) = left(:, 1:nvvo)
-         IF (nfroz > 0) fr(nocc + 1:nmo, 1:nfroz, ik) = left(:, nvvo + 1:nvir)
-      END DO
-      DEALLOCATE (av, left)
-
-      ! coverage of the active space by the IAOs
-      ALLOCATE (cov(niao, nact), tmp(nact, nact))
-      DO ik = 1, nk
-         CALL zmm('N', 'N', w(:, :, ik), b(:, :, ik), cov)
-         CALL zmm('C', 'N', cov, cov, tmp)
-         IF (MAXVAL(ABS(tmp - identity(nact))) > 1.0E-6_dp) &
-            CALL cp_abort(__LOCATION__, &
-               "lrLOSC2: occupied+VVO orbitals do not span the IAOs (check the MIN basis)")
-      END DO
-      DEALLOCATE (cov, tmp)
-
-      ! blocks
-      IF (ctrl%loc_mode == lrlosc_loc_joint) THEN
-         nblock = 1
-         blocks(:, 1) = [1, nact]
-      ELSE
-         nblock = 2
-         blocks(:, 1) = [1, nocc]
-         blocks(:, 2) = [nocc + 1, nact]
-      END IF
+      ALLOCATE (w(niao, nmo, nk), b(nmo, nact, nk), fr(nmo, MAX(nfroz, 1), nk))
+      CALL lrlosc_loc_space(kp, iao, MERGE(1.0E-2_dp, 1.0E-6_dp, ctrl%frozen_relocalize), w, b, fr)
+      CALL lrlosc_loc_blocks(ctrl, nocc, nact, nblock, blocks)
 
       ALLOCATE (full(nmo, nmo, nk))
       full = z_zero
@@ -256,10 +216,373 @@ CONTAINS
          lo%lo2co(:, :, ik) = CONJG(TRANSPOSE(full(:, :, ik)))
       END DO
       lo%mean_energy(:) = emean(order)
-      j = 0
+      IF (ALLOCATED(lo%order)) DEALLOCATE (lo%order)
+      ALLOCATE (lo%order(nmo))
+      lo%order(:) = order
       DEALLOCATE (w, b, fr, full, emean, order)
       CALL timestop(handle)
    END SUBROUTINE lrlosc_localize
+
+! **************************************************************************************************
+!> \brief Active space of the localization in parent-MO coordinates: W_k = IAO^H S C, the occupied MOs,
+!>        the VVOs (left singular vectors of C_vir^H S IAO with nonzero singular values) and the
+!>        frozen virtual complement, both semicanonical with the phase of the largest entry fixed
+!> \param kp ...
+!> \param iao orthonormal IAOs (nao, niao, nk)
+!> \param cov_tol tolerance of the IAO coverage check
+!> \param w (niao, nmo, nk)
+!> \param b active columns (nmo, niao, nk): [occupied | VVO]
+!> \param fr frozen complement (nmo, max(nfroz, 1), nk)
+! **************************************************************************************************
+   SUBROUTINE lrlosc_loc_space(kp, iao, cov_tol, w, b, fr)
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: iao
+      REAL(KIND=dp), INTENT(IN)                          :: cov_tol
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)  :: w, b, fr
+
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: av, cov, left, sc, tmp
+      INTEGER                                            :: i, ik, nact, nfroz, niao, nk, nmo, nocc, &
+                                                            nvir, nvvo
+
+      nk = kp%nk
+      nmo = kp%nmo
+      nocc = kp%nocc
+      nvir = nmo - nocc
+      niao = SIZE(iao, 2)
+      nvvo = niao - nocc
+      nact = niao
+      nfroz = nmo - nact
+      ALLOCATE (sc(kp%nao, nmo))
+      DO ik = 1, nk
+         CALL zmm('N', 'N', kp%s(:, :, ik), kp%c(:, :, ik), sc)
+         CALL zmm('C', 'N', iao(:, :, ik), sc, w(:, :, ik))
+      END DO
+      DEALLOCATE (sc)
+
+      ALLOCATE (av(nvir, niao), left(nvir, nvir))
+      b = z_zero
+      fr = z_zero
+      DO ik = 1, nk
+         DO i = 1, nocc
+            b(i, i, ik) = z_one
+         END DO
+         av(:, :) = CONJG(TRANSPOSE(w(:, nocc + 1:nmo, ik)))
+         CALL svd_left(av, left)
+         CALL semicanonical(left(:, 1:nvvo), kp%eps(nocc + 1:nmo, ik))
+         IF (nfroz > 0) CALL semicanonical(left(:, nvvo + 1:nvir), kp%eps(nocc + 1:nmo, ik))
+         b(nocc + 1:nmo, nocc + 1:nact, ik) = left(:, 1:nvvo)
+         IF (nfroz > 0) fr(nocc + 1:nmo, 1:nfroz, ik) = left(:, nvvo + 1:nvir)
+      END DO
+      DEALLOCATE (av, left)
+
+      ! coverage of the active space by the IAOs
+      ALLOCATE (cov(niao, nact), tmp(nact, nact))
+      DO ik = 1, nk
+         CALL zmm('N', 'N', w(:, :, ik), b(:, :, ik), cov)
+         CALL zmm('C', 'N', cov, cov, tmp)
+         IF (MAXVAL(ABS(tmp - identity(nact))) > cov_tol) &
+            CALL cp_abort(__LOCATION__, &
+               "lrLOSC2: occupied+VVO orbitals do not span the IAOs (check the MIN basis)")
+      END DO
+      DEALLOCATE (cov, tmp)
+   END SUBROUTINE lrlosc_loc_space
+
+! **************************************************************************************************
+!> \brief Column ranges of the localization blocks within the active space
+!> \param ctrl ...
+!> \param nocc ...
+!> \param nact ...
+!> \param nblock ...
+!> \param blocks (2, 2): first and last column of each block
+! **************************************************************************************************
+   SUBROUTINE lrlosc_loc_blocks(ctrl, nocc, nact, nblock, blocks)
+      TYPE(lrlosc_control_type), INTENT(IN)              :: ctrl
+      INTEGER, INTENT(IN)                                :: nocc, nact
+      INTEGER, INTENT(OUT)                               :: nblock
+      INTEGER, DIMENSION(2, 2), INTENT(OUT)              :: blocks
+
+      blocks = 0
+      IF (ctrl%loc_mode == lrlosc_loc_joint) THEN
+         nblock = 1
+         blocks(:, 1) = [1, nact]
+      ELSE
+         nblock = 2
+         blocks(:, 1) = [1, nocc]
+         blocks(:, 2) = [nocc + 1, nact]
+      END IF
+   END SUBROUTINE lrlosc_loc_blocks
+
+! **************************************************************************************************
+!> \brief Implicit (stationarity) part of the localization adjoint for one block.
+!>        U(data) solves g(U; data) = 0 with data = (A = W B, h1 = B^H e B, h2 = B^H e^2 B) per k.
+!>        For a function L(U) with dL = Re <Ubar, dU>, dU = U X, the X-gradient r = ah(U^H Ubar) and
+!>        H z = r (Riemannian Hessian; the common diagonal phase, a symmetry of J, is projected out)
+!>        give dL/d data = - d/d data <g, z> = - d/dt (dJ/d data)(U exp(t z)) at t = 0. Hessian products
+!>        and that mixed derivative are central differences of the analytic gradients along
+!>        U exp(+-t v). The result is mapped onto W and B and accumulated.
+!> \param kp ...
+!> \param ctrl ...
+!> \param w (niao, nmo, nk)
+!> \param bb block columns (nmo, n, nk)
+!> \param iao_atom ...
+!> \param u converged rotations (n, n, nk)
+!> \param ubar (n, n, nk)
+!> \param wbar (niao, nmo, nk), accumulated
+!> \param bbar (nmo, n, nk), accumulated
+!> \param unit_nr ...
+! **************************************************************************************************
+   SUBROUTINE lrlosc_loc_block_response(kp, ctrl, w, bb, iao_atom, u, ubar, wbar, bbar, unit_nr)
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
+      TYPE(lrlosc_control_type), INTENT(IN)              :: ctrl
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: w, bb, u, ubar
+      INTEGER, DIMENSION(:), INTENT(IN)                  :: iao_atom
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(INOUT) :: wbar, bbar
+      INTEGER, INTENT(IN)                                :: unit_nr
+
+      INTEGER, PARAMETER                                 :: max_cg = 2000
+      REAL(KIND=dp), PARAMETER                           :: tstep = 1.0E-4_dp
+
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: hb, tmp
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: abar_m, abar_p, g, h1_m, h1_p, h2_m, h2_p, &
+                                                            hp, pdir, r, res, z
+      INTEGER                                            :: i, icg, ik, n, nk, nmo
+      REAL(KIND=dp)                                      :: alpha, beta, obj, pap, rr, rr0, rr_new, &
+                                                            sbar, ebar, t
+      TYPE(loc_problem_type)                             :: prob
+
+      nk = kp%nk
+      nmo = kp%nmo
+      n = SIZE(bb, 2)
+      IF (n == 0) RETURN
+      CALL setup_problem(prob, kp, ctrl, w, bb, iao_atom)
+      ALLOCATE (g(n, n, nk), r(n, n, nk), z(n, n, nk), res(n, n, nk), pdir(n, n, nk), hp(n, n, nk), &
+                tmp(n, n))
+      CALL evaluate(prob, u, obj, sbar, ebar, g)
+      ! X-gradient of L
+      DO ik = 1, nk
+         CALL zmm('C', 'N', u(:, :, ik), ubar(:, :, ik), tmp)
+         r(:, :, ik) = 0.5_dp*(tmp - CONJG(TRANSPOSE(tmp)))
+      END DO
+      CALL project_phase(r)
+      ! conjugate gradients for H z = r
+      z = z_zero
+      res = r
+      pdir = res
+      rr0 = inner3(res, res)
+      rr = rr0
+      icg = 0
+      IF (rr0 > 0.0_dp) THEN
+         DO icg = 1, max_cg
+            CALL hessian_product(pdir, hp)
+            pap = inner3(pdir, hp)
+            IF (pap <= 0.0_dp) THEN
+               CPWARN("lrLOSC2 localization adjoint: Hessian is not positive definite")
+               EXIT
+            END IF
+            alpha = rr/pap
+            z = z + alpha*pdir
+            res = res - alpha*hp
+            rr_new = inner3(res, res)
+            IF (SQRT(rr_new) < 1.0E-12_dp*SQRT(rr0)) EXIT
+            beta = rr_new/rr
+            rr = rr_new
+            pdir = res + beta*pdir
+         END DO
+      END IF
+      IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,I4,A,ES10.2,A,ES10.2,A,I5)') &
+         "LRLOSC| localization adjoint n =", n, "  |g| =", SQRT(inner3(g, g)), "  |r| =", SQRT(rr0), &
+         "  CG iterations", icg
+
+      ! mixed derivative along z
+      IF (inner3(z, z) > 0.0_dp) THEN
+         ALLOCATE (abar_p(prob%niao, n, nk), abar_m(prob%niao, n, nk), h1_p(n, n, nk), h1_m(n, n, nk), &
+                   h2_p(n, n, nk), h2_m(n, n, nk), hb(nmo, n))
+         t = tstep/SQRT(inner3(z, z))
+         CALL rotate(u, t, z, pdir)
+         CALL data_adjoint(prob, pdir, abar_p, h1_p, h2_p)
+         CALL rotate(u, -t, z, pdir)
+         CALL data_adjoint(prob, pdir, abar_m, h1_m, h2_m)
+         DO ik = 1, nk
+            abar_p(:, :, ik) = -(abar_p(:, :, ik) - abar_m(:, :, ik))/(2.0_dp*t)
+            h1_p(:, :, ik) = -(h1_p(:, :, ik) - h1_m(:, :, ik))/(2.0_dp*t)
+            h2_p(:, :, ik) = -(h2_p(:, :, ik) - h2_m(:, :, ik))/(2.0_dp*t)
+            ! A = W B: Wbar += Abar B^H, Bbar += W^H Abar; h = B^H e B: Bbar += e B (hbar + hbar^H)
+            CALL zmm('N', 'C', abar_p(:, :, ik), bb(:, :, ik), wbar(:, :, ik), beta=z_one)
+            CALL zmm('C', 'N', w(:, :, ik), abar_p(:, :, ik), bbar(:, :, ik), beta=z_one)
+            DO i = 1, n
+               hb(:, i) = kp%eps(:, ik)*bb(:, i, ik)
+            END DO
+            CALL zmm('N', 'N', hb, h1_p(:, :, ik) + CONJG(TRANSPOSE(h1_p(:, :, ik))), bbar(:, :, ik), &
+                     beta=z_one)
+            DO i = 1, n
+               hb(:, i) = kp%eps(:, ik)**2*bb(:, i, ik)
+            END DO
+            CALL zmm('N', 'N', hb, h2_p(:, :, ik) + CONJG(TRANSPOSE(h2_p(:, :, ik))), bbar(:, :, ik), &
+                     beta=z_one)
+         END DO
+         DEALLOCATE (abar_p, abar_m, h1_p, h1_m, h2_p, h2_m, hb)
+      END IF
+      DEALLOCATE (g, r, z, res, pdir, hp, tmp)
+      CALL release_problem(prob)
+
+   CONTAINS
+      SUBROUTINE hessian_product(v, hv)
+         COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)  :: v
+         COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(OUT) :: hv
+
+         COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :) :: gm, gp, uu
+         REAL(KIND=dp)                                     :: e1, e2, e3, s
+
+         ALLOCATE (gp(n, n, nk), gm(n, n, nk), uu(n, n, nk))
+         s = tstep/SQRT(MAX(inner3(v, v), TINY(1.0_dp)))
+         CALL rotate(u, s, v, uu)
+         CALL evaluate(prob, uu, e1, e2, e3, gp)
+         CALL rotate(u, -s, v, uu)
+         CALL evaluate(prob, uu, e1, e2, e3, gm)
+         hv(:, :, :) = (gp - gm)/(2.0_dp*s)
+         CALL project_phase(hv)
+         DEALLOCATE (gp, gm, uu)
+      END SUBROUTINE hessian_product
+   END SUBROUTINE lrlosc_loc_block_response
+
+! **************************************************************************************************
+!> \brief uu = u exp(t v) per k
+!> \param u ...
+!> \param t ...
+!> \param v ...
+!> \param uu ...
+! **************************************************************************************************
+   SUBROUTINE rotate(u, t, v, uu)
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: u
+      REAL(KIND=dp), INTENT(IN)                          :: t
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: v
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)  :: uu
+
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: ex
+      INTEGER                                            :: ik
+
+      ALLOCATE (ex(SIZE(u, 1), SIZE(u, 1)))
+      DO ik = 1, SIZE(u, 3)
+         CALL expm_antiherm(t*v(:, :, ik), ex)
+         CALL zmm('N', 'N', u(:, :, ik), ex, uu(:, :, ik))
+      END DO
+      DEALLOCATE (ex)
+   END SUBROUTINE rotate
+
+! **************************************************************************************************
+!> \brief Remove the common diagonal phase X_k = i diag(theta) (the same at every k), a symmetry of J
+!> \param x ...
+! **************************************************************************************************
+   SUBROUTINE project_phase(x)
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(INOUT) :: x
+
+      INTEGER                                            :: i
+      REAL(KIND=dp)                                      :: m
+
+      DO i = 1, SIZE(x, 1)
+         m = SUM(AIMAG(x(i, i, :)))/REAL(SIZE(x, 3), dp)
+         x(i, i, :) = x(i, i, :) - CMPLX(0.0_dp, m, KIND=dp)
+      END DO
+   END SUBROUTINE project_phase
+
+! **************************************************************************************************
+!> \brief Re sum conj(x1) x2
+!> \param x1 ...
+!> \param x2 ...
+!> \return ...
+! **************************************************************************************************
+   FUNCTION inner3(x1, x2) RESULT(res)
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: x1, x2
+      REAL(KIND=dp)                                      :: res
+
+      res = REAL(SUM(CONJG(x1)*x2), dp)
+   END FUNCTION inner3
+
+! **************************************************************************************************
+!> \brief Gradient of J at fixed U with respect to the block data: A_k = W B (niao, n), and the
+!>        uncentred moments h1_k = B^H e B, h2_k = B^H e^2 B (J only depends on the variance)
+!> \param prob ...
+!> \param u ...
+!> \param abar (niao, n, nk)
+!> \param h1bar (n, n, nk), Hermitian
+!> \param h2bar (n, n, nk), Hermitian
+! **************************************************************************************************
+   SUBROUTINE data_adjoint(prob, u, abar, h1bar, h2bar)
+      TYPE(loc_problem_type), INTENT(IN)                 :: prob
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: u
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)  :: abar, h1bar, h2bar
+
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: fbar, hu, ud, wbs, wsum
+      INTEGER                                            :: i, ia, ik, ir, n, niao, nk, np, p
+      REAL(KIND=dp)                                      :: ebar, rho, sbar
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: d, mu, nu, wd, wv
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: q
+
+      n = prob%n
+      nk = prob%nk
+      niao = prob%niao
+      np = prob%nr*niao
+      ALLOCATE (wsum(np, n), wbs(np, n), fbar(np, n), q(prob%natom, prob%nr, n), d(n), mu(n), nu(n), &
+                wd(n), wv(n), hu(n, n), ud(n, n))
+      wsum = z_zero
+      DO ik = 1, nk
+         CALL zmm('N', 'N', prob%f(:, :, ik), u(:, :, ik), wsum, beta=z_one)
+      END DO
+      q = 0.0_dp
+      DO i = 1, n
+         DO ir = 1, prob%nr
+            DO ia = 1, niao
+               p = (ir - 1)*niao + ia
+               q(prob%iao_atom(ia), ir, i) = q(prob%iao_atom(ia), ir, i) + ABS(wsum(p, i))**2
+            END DO
+         END DO
+         d(i) = 1.0_dp - SUM(q(:, :, i)**2)
+      END DO
+      mu = 0.0_dp
+      nu = 0.0_dp
+      DO ik = 1, nk
+         CALL zmm('N', 'N', prob%h1(:, :, ik), u(:, :, ik), hu)
+         DO i = 1, n
+            mu(i) = mu(i) + REAL(DOT_PRODUCT(u(:, i, ik), hu(:, i)), dp)/REAL(nk, dp)
+         END DO
+         CALL zmm('N', 'N', prob%h2(:, :, ik), u(:, :, ik), hu)
+         DO i = 1, n
+            nu(i) = nu(i) + REAL(DOT_PRODUCT(u(:, i, ik), hu(:, i)), dp)/REAL(nk, dp)
+         END DO
+      END DO
+      sbar = SUM(d)/REAL(n, dp)
+      ebar = prob%ce*SUM(nu - mu**2)/REAL(n, dp)
+      rho = SQRT(sbar**2 + ebar**2 + prob%eta**2)
+      wd = sbar/(rho*REAL(n, dp))
+      wv = prob%ce*ebar/(rho*REAL(n, dp))
+      ! dJ/d wsum = -4 wd q wsum
+      DO i = 1, n
+         DO ir = 1, prob%nr
+            DO ia = 1, niao
+               p = (ir - 1)*niao + ia
+               wbs(p, i) = -4.0_dp*wd(i)*q(prob%iao_atom(ia), ir, i)*wsum(p, i)
+            END DO
+         END DO
+      END DO
+      ! centred moments: mu is shifted back (v = nu - mu^2 is shift invariant)
+      mu = mu + prob%shift
+      DO ik = 1, nk
+         CALL zmm('N', 'C', wbs, u(:, :, ik), fbar)
+         abar(:, :, ik) = z_zero
+         DO ir = 1, prob%nr
+            abar(:, :, ik) = abar(:, :, ik) + CONJG(prob%phase(ir, ik))*fbar((ir - 1)*niao + 1:ir*niao, :)
+         END DO
+         DO i = 1, n
+            ud(:, i) = u(:, i, ik)*(-2.0_dp*wv(i)*mu(i)/REAL(nk, dp))
+         END DO
+         CALL zmm('N', 'C', ud, u(:, :, ik), h1bar(:, :, ik))
+         DO i = 1, n
+            ud(:, i) = u(:, i, ik)*(wv(i)/REAL(nk, dp))
+         END DO
+         CALL zmm('N', 'C', ud, u(:, :, ik), h2bar(:, :, ik))
+      END DO
+      DEALLOCATE (wsum, wbs, fbar, q, d, mu, nu, wd, wv, hu, ud)
+   END SUBROUTINE data_adjoint
 
 ! **************************************************************************************************
 !> \brief Diagonalize diag(eps) in the span of b and fix each column phase by its largest entry
@@ -326,13 +649,15 @@ CONTAINS
       prob%natom = kp%natom
       prob%ce = SQRT(ctrl%loc_gamma)/ctrl%loc_energy_scale**2
       prob%eta = ctrl%loc_eta
-      ALLOCATE (prob%f(nk*niao, n, nk), prob%h1(n, n, nk), prob%h2(n, n, nk), prob%iao_atom(niao))
+      ALLOCATE (prob%f(nk*niao, n, nk), prob%h1(n, n, nk), prob%h2(n, n, nk), prob%iao_atom(niao), &
+                prob%phase(nk, nk))
       prob%iao_atom(:) = iao_atom
       ALLOCATE (amp(niao, n), hb(nmo, n))
       DO ik = 1, nk
          CALL zmm('N', 'N', w(:, :, ik), bb(:, :, ik), amp)
          DO ir = 1, nk
             phase = EXP(CMPLX(0.0_dp, twopi*DOT_PRODUCT(kp%xkp(:, ik), REAL(kp%rvec(:, ir), dp)), KIND=dp))
+            prob%phase(ir, ik) = phase/REAL(nk, dp)
             prob%f((ir - 1)*niao + 1:ir*niao, :, ik) = phase*amp/REAL(nk, dp)
          END DO
          DO i = 1, n
@@ -352,6 +677,7 @@ CONTAINS
          END DO
       END DO
       shift = shift/REAL(n*nk, dp)
+      prob%shift = shift
       DO ik = 1, nk
          prob%h2(:, :, ik) = prob%h2(:, :, ik) - 2.0_dp*shift*prob%h1(:, :, ik)
          prob%h1(:, :, ik) = prob%h1(:, :, ik) - shift*identity(n)
@@ -371,6 +697,7 @@ CONTAINS
       IF (ALLOCATED(prob%h1)) DEALLOCATE (prob%h1)
       IF (ALLOCATED(prob%h2)) DEALLOCATE (prob%h2)
       IF (ALLOCATED(prob%iao_atom)) DEALLOCATE (prob%iao_atom)
+      IF (ALLOCATED(prob%phase)) DEALLOCATE (prob%phase)
    END SUBROUTINE release_problem
 
 ! **************************************************************************************************

@@ -388,6 +388,7 @@ list(
   lrlosc_kp_data.F
   lrlosc_linalg.F
   lrlosc_localization.F
+  lrlosc_loc_grad.F
   lrlosc_methods.F
   lrlosc_types.F
   lrlosc_scf.F

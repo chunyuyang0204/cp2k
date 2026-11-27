@@ -395,6 +395,20 @@ CONTAINS
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
+      CALL keyword_create(keyword, __LOCATION__, name="FROZEN_STATE_RELOCALIZE", &
+                          description="Debug (with FROZEN_STATE_READ): keep the frozen MOs and energies but "// &
+                          "localize them again in the current geometry.", &
+                          usage="FROZEN_STATE_RELOCALIZE T", default_l_val=.FALSE., lone_keyword_l_val=.TRUE.)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="DEBUG_LOC_GRADIENT", &
+                          description="Debug: print L = sum_i g_i |sum_k t_ik^H C_lo(k)_i|^2 for fixed g, t and "// &
+                          "its nuclear gradient through the localization at frozen MOs (FROZEN_STATE_RELOCALIZE).", &
+                          usage="DEBUG_LOC_GRADIENT T", default_l_val=.FALSE., lone_keyword_l_val=.TRUE.)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
    END SUBROUTINE create_lrlosc_section
 
 END MODULE input_cp2k_lrlosc

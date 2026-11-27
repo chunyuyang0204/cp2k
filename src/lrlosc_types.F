@@ -147,6 +147,9 @@ MODULE lrlosc_types
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)    :: mean_energy
       ! self-localized LOs: column j of C_lo is unsorted column order(j) of C [B U | frozen]
       INTEGER, ALLOCATABLE, DIMENSION(:)          :: order
+      ! the parent MOs the localization used and the unsorted full(k) (later MO gauge changes keep them)
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :) :: loc_c, loc_full
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :) :: loc_eps
       REAL(KIND=dp)                               :: objective_occ = 0.0_dp, objective_vir = 0.0_dp
    END TYPE lrlosc_lo_type
 
@@ -198,6 +201,9 @@ CONTAINS
       IF (ALLOCATED(lo%c_ref)) DEALLOCATE (lo%c_ref)
       IF (ALLOCATED(lo%mean_energy)) DEALLOCATE (lo%mean_energy)
       IF (ALLOCATED(lo%order)) DEALLOCATE (lo%order)
+      IF (ALLOCATED(lo%loc_c)) DEALLOCATE (lo%loc_c)
+      IF (ALLOCATED(lo%loc_full)) DEALLOCATE (lo%loc_full)
+      IF (ALLOCATED(lo%loc_eps)) DEALLOCATE (lo%loc_eps)
    END SUBROUTINE lrlosc_lo_release
 
 ! **************************************************************************************************

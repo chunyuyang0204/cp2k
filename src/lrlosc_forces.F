@@ -77,8 +77,10 @@ CONTAINS
 !> \param e_total E_DFA[P] + E_lrLOSC of the committed orbitals
 !> \param e_losc E_lrLOSC of the committed orbitals
 !> \param unit_nr ...
+!> \param metric_term the LO metric term of A (default); off when dC_lo/dR is supplied in full
+!>        (frozen parent MOs, FROZEN_STATE_RELOCALIZE)
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_relaxed_state(qs_env, kp, lo, kappa_r, calc_forces, e_total, e_losc, unit_nr)
+   SUBROUTINE lrlosc_relaxed_state(qs_env, kp, lo, kappa_r, calc_forces, e_total, e_losc, unit_nr, metric_term)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_lo_type), INTENT(INOUT)                :: lo
@@ -86,6 +88,7 @@ CONTAINS
       LOGICAL, INTENT(IN)                                :: calc_forces
       REAL(KIND=dp), INTENT(OUT)                         :: e_total, e_losc
       INTEGER, INTENT(IN)                                :: unit_nr
+      LOGICAL, INTENT(IN), OPTIONAL                      :: metric_term
 
       CHARACTER(len=*), PARAMETER :: routineN = 'lrlosc_relaxed_state'
 
@@ -114,7 +117,7 @@ CONTAINS
          WRITE (unit_nr, '(T3,A,T56,F25.12)') "LRLOSC| Quickstep total energy incl. lrLOSC [Hartree]", &
             e_total
       END IF
-      IF (calc_forces) CALL lrlosc_force_w_matrix(qs_env, kp, lo, vk, unit_nr)
+      IF (calc_forces) CALL lrlosc_force_w_matrix(qs_env, kp, lo, vk, unit_nr, metric_term)
       DEALLOCATE (hk, vk, sc)
       CALL timestop(handle)
    END SUBROUTINE lrlosc_relaxed_state
@@ -126,13 +129,15 @@ CONTAINS
 !> \param lo ...
 !> \param vk (nlo, nlo, nk) LO-basis potential of the committed density
 !> \param unit_nr ...
+!> \param metric_term ...
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_force_w_matrix(qs_env, kp, lo, vk, unit_nr)
+   SUBROUTINE lrlosc_force_w_matrix(qs_env, kp, lo, vk, unit_nr, metric_term)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_lo_type), INTENT(IN)                   :: lo
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: vk
       INTEGER, INTENT(IN)                                :: unit_nr
+      LOGICAL, INTENT(IN), OPTIONAL                      :: metric_term
 
       CHARACTER(len=*), PARAMETER :: routineN = 'lrlosc_force_w_matrix'
 
@@ -185,7 +190,17 @@ CONTAINS
          amat(:, :) = amat + CONJG(TRANSPOSE(amat))
          ! orthonormality of the LOs: the metric part of dC_lo is explicit for any parametrization;
          ! self-localized LOs use c_ref = C_lo (G = 1), leaving only their unitary rotations as response
-         IF (ALLOCATED(lo%c_ref)) THEN
+         IF (PRESENT(metric_term)) THEN
+            IF (.NOT. metric_term) THEN
+               ! nothing: the caller adds the whole dC_lo/dR
+            ELSE IF (ALLOCATED(lo%c_ref)) THEN
+               CALL file_metric_term(kp%s(:, :, ik), pmat, lo%c_ref(:, :, ik), lo%c_lo(:, :, ik), &
+                                     vk(:, :, ik), amat, lo_err)
+            ELSE
+               CALL file_metric_term(kp%s(:, :, ik), pmat, lo%c_lo(:, :, ik), lo%c_lo(:, :, ik), &
+                                     vk(:, :, ik), amat, lo_err)
+            END IF
+         ELSE IF (ALLOCATED(lo%c_ref)) THEN
             CALL file_metric_term(kp%s(:, :, ik), pmat, lo%c_ref(:, :, ik), lo%c_lo(:, :, ik), &
                                   vk(:, :, ik), amat, lo_err)
          ELSE

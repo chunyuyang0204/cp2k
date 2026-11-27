@@ -31,6 +31,7 @@ MODULE lrlosc_kappa_grad
    USE kinds,                           ONLY: dp
    USE lrlosc_integrals,                ONLY: lrlosc_basis_type,&
                                               lrlosc_coulomb_q_force,&
+                                              lrlosc_lo_records_adjoint,&
                                               lrlosc_lattice_2c_force,&
                                               lrlosc_metric_operator,&
                                               lrlosc_op_overlap,&
@@ -46,6 +47,8 @@ MODULE lrlosc_kappa_grad
    USE lrlosc_store,                    ONLY: lrlosc_pair,&
                                               lrlosc_store_load_t,&
                                               lrlosc_store_type
+   USE lrlosc_curvature,                ONLY: lrlosc_lo_potential
+   USE lrlosc_loc_grad,                 ONLY: lrlosc_loc_gradient
    USE lrlosc_xc_grad,                  ONLY: lrlosc_xc_kappa_grad
    USE lrlosc_types,                    ONLY: lrlosc_control_type,&
                                               lrlosc_degen_none,&
@@ -56,7 +59,9 @@ MODULE lrlosc_kappa_grad
                                               lrlosc_metric_overlap
    USE mathconstants,                   ONLY: twopi
    USE message_passing,                 ONLY: mp_para_env_type
-   USE qs_environment_types,            ONLY: qs_environment_type
+   USE particle_types,                  ONLY: particle_type
+   USE qs_environment_types,            ONLY: get_qs_env,&
+                                              qs_environment_type
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -65,7 +70,7 @@ MODULE lrlosc_kappa_grad
 
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'lrlosc_kappa_grad'
 
-   PUBLIC :: lrlosc_coulomb_kappa_grad, lrlosc_debug_kappa_gradient
+   PUBLIC :: lrlosc_coulomb_kappa_grad, lrlosc_debug_kappa_gradient, lrlosc_response_forces
 
 CONTAINS
 
@@ -88,9 +93,10 @@ CONTAINS
 !> \param part debug: 1 replaces K by K2 = Re sum_q <A_q, M_q> + <B_q, V_q>, 2 by
 !>        K3 = Re sum_q <A_q, Pi_q> + <B_q, R_D,q> (fixed A, B; g_q unused)
 !> \param kpart value of K2 or K3
+!> \param rd_bar_out adjoint of R_D,q (naux, nlo, nq): the LO side of the records
 ! **************************************************************************************************
    SUBROUTINE lrlosc_coulomb_kappa_grad(qs_env, kp, ctrl, lo, store, ri, orb, op, op_range, m_q, v_q, g_q, &
-                                        para_env, grad, part, kpart)
+                                        para_env, grad, part, kpart, rd_bar_out)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_control_type), INTENT(IN)              :: ctrl
@@ -104,6 +110,8 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT)      :: grad
       INTEGER, INTENT(IN), OPTIONAL                      :: part
       REAL(KIND=dp), INTENT(OUT), OPTIONAL               :: kpart
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(OUT), &
+         OPTIONAL                                        :: rd_bar_out
 
       CHARACTER(len=*), PARAMETER :: routineN = 'lrlosc_coulomb_kappa_grad'
       REAL(KIND=dp), PARAMETER                           :: spin = 4.0_dp
@@ -214,6 +222,7 @@ CONTAINS
          CALL lrlosc_coulomb_q_force(qs_env, kp, ri, ctrl%ri_metric == lrlosc_metric_overlap, ctrl%ri_omega, &
                                      ctrl%eps_integral, m_bar, v_bar, grad)
       IF (PRESENT(kpart)) kpart = kp_val
+      IF (PRESENT(rd_bar_out)) rd_bar_out(:, :, :) = rd_bar
       DEALLOCATE (omega_q, rd_bar, m_bar, v_bar)
       CALL timestop(handle)
    END SUBROUTINE lrlosc_coulomb_kappa_grad
@@ -285,17 +294,18 @@ CONTAINS
 
       COMPLEX(KIND=dp)                                   :: phase
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: cz
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: g_q, xbar
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: clo_bar, g_q, rdb
       INTEGER                                            :: handle, i, iat, ik, iq, ir, j, nk, nlo
-      REAL(KIND=dp)                                      :: kpart, kval, kxc, op_range_s
+      REAL(KIND=dp)                                      :: kpart, kval, kxc
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: wm, wv, zbar
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: grad
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: gr
-      TYPE(coulomb_operator_type)                        :: op_s
 
       CALL timeset(routineN, handle)
       IF (ctrl%debug_kappa_part == 3 .AND. .NOT. ctrl%include_xc) CALL cp_abort(__LOCATION__, &
          "lrLOSC2 DEBUG_KAPPA_PART 3 (XC only) needs INCLUDE_XC")
+      IF (ctrl%frozen_relocalize .AND. ctrl%debug_kappa_part /= 0) CALL cp_abort(__LOCATION__, &
+         "lrLOSC2 DEBUG_KAPPA_GRADIENT with FROZEN_STATE_RELOCALIZE needs DEBUG_KAPPA_PART 0")
       nk = kp%nk
       nlo = lo%nlo
       ALLOCATE (gr(nlo, nlo, nk), g_q(nlo, nlo, nk), grad(3, kp%natom), zbar(nlo))
@@ -307,6 +317,22 @@ CONTAINS
          END DO
       END DO
       kval = SUM(gr*kappa%kappa_r)
+      IF (ctrl%frozen_relocalize) THEN
+         ! LOs localized again at every geometry: K = sum_R sum_ij h_ij kappa_R,ij^2 is invariant under
+         ! the LO phases and lattice translations; its weights g_R = 2 h kappa_R
+         DO ir = 1, nk
+            DO j = 1, nlo
+               DO i = 1, nlo
+                  gr(i, j, ir) = COS(REAL(i + 2*j, dp))/REAL(1 + ABS(i - j), dp)
+               END DO
+            END DO
+         END DO
+         kval = SUM(gr*kappa%kappa_r**2)
+         gr(:, :, :) = 2.0_dp*gr*kappa%kappa_r
+         ALLOCATE (clo_bar(kp%nao, nlo, nk), rdb(SIZE(m_q, 1), nlo, nk))
+         clo_bar = z_zero
+         rdb = z_zero
+      END IF
       ! G_q = w_q sum_R g_R exp(+2 pi i q.R)
       g_q = z_zero
       DO iq = 1, nk
@@ -317,12 +343,22 @@ CONTAINS
       END DO
       grad = 0.0_dp
       IF (ctrl%debug_kappa_part /= 3) THEN
-         CALL lrlosc_coulomb_kappa_grad(qs_env, kp, ctrl, lo, store, ri, orb, op, op_range, m_q, v_q, g_q, &
-                                        para_env, grad, part=ctrl%debug_kappa_part, kpart=kpart)
+         IF (ctrl%frozen_relocalize) THEN
+            CALL lrlosc_coulomb_kappa_grad(qs_env, kp, ctrl, lo, store, ri, orb, op, op_range, m_q, v_q, g_q, &
+                                           para_env, grad, rd_bar_out=rdb)
+            CALL lrlosc_lo_records_adjoint(kp, ri, orb, op, op_range, para_env, nlo, lo%c_lo, rdb, clo_bar)
+         ELSE
+            CALL lrlosc_coulomb_kappa_grad(qs_env, kp, ctrl, lo, store, ri, orb, op, op_range, m_q, v_q, g_q, &
+                                           para_env, grad, part=ctrl%debug_kappa_part, kpart=kpart)
+         END IF
          IF (ctrl%debug_kappa_part /= 0) kval = kpart
       END IF
       IF (ctrl%include_xc .AND. (ctrl%debug_kappa_part == 0 .OR. ctrl%debug_kappa_part == 3)) THEN
-         CALL lrlosc_xc_kappa_grad(qs_env, kp, orb, lo%c_lo, ctrl, g_q, grad, kpart)
+         IF (ctrl%frozen_relocalize) THEN
+            CALL lrlosc_xc_kappa_grad(qs_env, kp, orb, lo%c_lo, ctrl, g_q, grad, kpart, clo_bar)
+         ELSE
+            CALL lrlosc_xc_kappa_grad(qs_env, kp, orb, lo%c_lo, ctrl, g_q, grad, kpart)
+         END IF
          ! the same functional from the forward curvature, Re sum_q <Herm G_q, kappa_xc^q>
          kxc = 0.0_dp
          DO iq = 1, nk
@@ -334,23 +370,16 @@ CONTAINS
       END IF
       ! screened head through the LO charges z_i = mean_k (C_lo^H S_k C_lo)_ii
       IF (ctrl%coulomb_head == lrlosc_head_gb .AND. ctrl%debug_kappa_part == 0) THEN
-         DO i = 1, nlo
-            zbar(i) = 0.0_dp
-            DO ir = 1, nk
-               zbar(i) = zbar(i) + kappa%head_screened*SUM((gr(i, :, ir) + gr(:, i, ir))*kappa%charges)
-            END DO
-         END DO
-         ALLOCATE (xbar(kp%nao, kp%nao, nk), cz(kp%nao, nlo))
-         DO ik = 1, nk
-            DO i = 1, nlo
-               cz(:, i) = lo%c_lo(:, i, ik)*zbar(i)
-            END DO
-            CALL zmm('N', 'C', cz, lo%c_lo(:, :, ik), xbar(:, :, ik))
-            xbar(:, :, ik) = kp%wkp(ik)*xbar(:, :, ik)
-         END DO
-         CALL lrlosc_metric_operator(.TRUE., 0.0_dp, 1.0_dp, op_s, op_range_s)
-         CALL lrlosc_lattice_2c_force(qs_env, kp, orb, orb, lrlosc_op_overlap, op_s, 0.0_dp, kp%xkp, xbar, grad)
-         DEALLOCATE (xbar, cz)
+         IF (ctrl%frozen_relocalize) THEN
+            CALL head_adjoint(qs_env, kp, lo, kappa, orb, gr, grad, clo_bar)
+         ELSE
+            CALL head_adjoint(qs_env, kp, lo, kappa, orb, gr, grad)
+         END IF
+      END IF
+      ! response of the LOs localized again (frozen parent MOs)
+      IF (ctrl%frozen_relocalize) THEN
+         CALL lrlosc_loc_gradient(qs_env, kp, ctrl, lo, orb, clo_bar, grad, unit_nr)
+         DEALLOCATE (clo_bar, rdb)
       END IF
       ! spectra of the metric and the Coulomb matrix (conditioning of T = V^1/2 M^-1)
       ALLOCATE (wm(SIZE(m_q, 1)), wv(SIZE(m_q, 1)), cz(SIZE(m_q, 1), SIZE(m_q, 1)))
@@ -372,5 +401,206 @@ CONTAINS
       DEALLOCATE (gr, g_q, grad, zbar)
       CALL timestop(handle)
    END SUBROUTINE lrlosc_debug_kappa_gradient
+
+
+! **************************************************************************************************
+!> \brief Explicit gradient of the screened head kappa_R,ij += h z_i z_j through the LO charges
+!>        z_i = sum_k w_k (C_lo^H S_k C_lo)_ii for weights g_R = dK/dkappa_R, and optionally Cbar_lo
+!> \param qs_env ...
+!> \param kp ...
+!> \param lo ...
+!> \param kappa ...
+!> \param orb ...
+!> \param gr (nlo, nlo, nk)
+!> \param grad accumulated
+!> \param clo_bar optional, accumulated
+! **************************************************************************************************
+   SUBROUTINE head_adjoint(qs_env, kp, lo, kappa, orb, gr, grad, clo_bar)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
+      TYPE(lrlosc_lo_type), INTENT(IN)                   :: lo
+      TYPE(lrlosc_kappa_type), INTENT(IN)                :: kappa
+      TYPE(lrlosc_basis_type), INTENT(IN)                :: orb
+      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(IN)      :: gr
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT)      :: grad
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(INOUT), &
+         OPTIONAL                                        :: clo_bar
+
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: cz, sc
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: xbar
+      INTEGER                                            :: i, ik, ir, nk, nlo
+      REAL(KIND=dp)                                      :: op_range_s
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: zbar
+      TYPE(coulomb_operator_type)                        :: op_s
+
+      nk = kp%nk
+      nlo = lo%nlo
+      ALLOCATE (zbar(nlo), xbar(kp%nao, kp%nao, nk), cz(kp%nao, nlo), sc(kp%nao, nlo))
+      DO i = 1, nlo
+         zbar(i) = 0.0_dp
+         DO ir = 1, nk
+            zbar(i) = zbar(i) + kappa%head_screened*SUM((gr(i, :, ir) + gr(:, i, ir))*kappa%charges)
+         END DO
+      END DO
+      DO ik = 1, nk
+         DO i = 1, nlo
+            cz(:, i) = lo%c_lo(:, i, ik)*zbar(i)
+         END DO
+         CALL zmm('N', 'C', cz, lo%c_lo(:, :, ik), xbar(:, :, ik))
+         xbar(:, :, ik) = kp%wkp(ik)*xbar(:, :, ik)
+         IF (PRESENT(clo_bar)) THEN
+            ! Cbar += 2 w_k zbar_i S C_lo
+            CALL zmm('N', 'N', kp%s(:, :, ik), lo%c_lo(:, :, ik), sc)
+            DO i = 1, nlo
+               clo_bar(:, i, ik) = clo_bar(:, i, ik) + 2.0_dp*kp%wkp(ik)*zbar(i)*sc(:, i)
+            END DO
+         END IF
+      END DO
+      CALL lrlosc_metric_operator(.TRUE., 0.0_dp, 1.0_dp, op_s, op_range_s)
+      CALL lrlosc_lattice_2c_force(qs_env, kp, orb, orb, lrlosc_op_overlap, op_s, 0.0_dp, kp%xkp, xbar, grad)
+      DEALLOCATE (zbar, xbar, cz, sc)
+   END SUBROUTINE head_adjoint
+
+! **************************************************************************************************
+!> \brief Curvature and LO responses of the SCF 1 force for self-localized LOs at frozen parent MOs
+!>        (FROZEN_STATE_RELOCALIZE; the parent response, stage 4, is not included):
+!>          E_L = sum_i kappa_0,ii lam_0,ii - sum_R,ij kappa_R,ij |lam_R,ij|^2,
+!>        g_R = dE_L/dkappa_R, the explicit curvature gradient at the parent state, the C_lo adjoints of
+!>        the records, the XC LO products, the head and of E_L at fixed kappa,
+!>          Cbar_lo += (2/Nk) S P S C_lo V_k,
+!>        and their localization response. The gradient is added to the particle forces.
+!> \param qs_env ...
+!> \param kp SCF 1 state (occupations and orbitals of lam and P)
+!> \param kpp parent state of the curvature
+!> \param ctrl ...
+!> \param lo ...
+!> \param kappa ...
+!> \param store ...
+!> \param ri ...
+!> \param orb ...
+!> \param op ...
+!> \param op_range ...
+!> \param m_q ...
+!> \param v_q ...
+!> \param para_env ...
+!> \param unit_nr ...
+! **************************************************************************************************
+   SUBROUTINE lrlosc_response_forces(qs_env, kp, kpp, ctrl, lo, kappa, store, ri, orb, op, op_range, m_q, v_q, &
+                                     para_env, unit_nr)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp, kpp
+      TYPE(lrlosc_control_type), INTENT(IN)              :: ctrl
+      TYPE(lrlosc_lo_type), INTENT(IN)                   :: lo
+      TYPE(lrlosc_kappa_type), INTENT(IN)                :: kappa
+      TYPE(lrlosc_store_type), INTENT(INOUT)             :: store
+      TYPE(lrlosc_basis_type), INTENT(IN)                :: ri, orb
+      TYPE(coulomb_operator_type), INTENT(IN)            :: op
+      REAL(KIND=dp), INTENT(IN)                          :: op_range
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: m_q, v_q
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+      INTEGER, INTENT(IN)                                :: unit_nr
+
+      CHARACTER(len=*), PARAMETER :: routineN = 'lrlosc_response_forces'
+
+      COMPLEX(KIND=dp)                                   :: phase
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: cw, pmat, t1, t2
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: clo_bar, g_q, lam_k, lam_r, rdb, vk
+      INTEGER                                            :: handle, i, iat, ik, iq, ir, n, nao, nk, nlo, nmo
+      REAL(KIND=dp)                                      :: e_l, kxc
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: grad
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: gr
+      TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
+
+      CALL timeset(routineN, handle)
+      nk = kp%nk
+      nao = kp%nao
+      nmo = kp%nmo
+      nlo = lo%nlo
+      ALLOCATE (lam_k(nlo, nlo, nk), lam_r(nlo, nlo, nk), gr(nlo, nlo, nk), g_q(nlo, nlo, nk), &
+                clo_bar(nao, nlo, nk), rdb(SIZE(m_q, 1), nlo, nk), vk(nlo, nlo, nk), grad(3, kp%natom), &
+                cw(nlo, nmo), pmat(nao, nao), t1(nao, nlo), t2(nao, nlo))
+      ! per-spin lam_R of the SCF 1 orbitals and g_R = dE_L/dkappa_R
+      DO ik = 1, nk
+         DO n = 1, nmo
+            cw(:, n) = lo%lo2co(:, n, ik)*0.5_dp*kp%occ(n, ik)
+         END DO
+         CALL zmm('N', 'C', cw, lo%lo2co(:, :, ik), lam_k(:, :, ik))
+      END DO
+      lam_r = z_zero
+      DO ir = 1, nk
+         DO ik = 1, nk
+            phase = EXP(CMPLX(0.0_dp, -twopi*DOT_PRODUCT(kp%xkp(:, ik), REAL(kp%rvec(:, ir), dp)), KIND=dp))
+            lam_r(:, :, ir) = lam_r(:, :, ir) + phase*lam_k(:, :, ik)/REAL(nk, dp)
+         END DO
+      END DO
+      gr(:, :, :) = -ABS(lam_r)**2
+      DO i = 1, nlo
+         gr(i, i, kp%home_r) = gr(i, i, kp%home_r) + REAL(lam_r(i, i, kp%home_r), dp)
+      END DO
+      g_q = z_zero
+      DO iq = 1, nk
+         DO ir = 1, nk
+            phase = EXP(CMPLX(0.0_dp, twopi*DOT_PRODUCT(kp%xq(:, iq), REAL(kp%rvec(:, ir), dp)), KIND=dp))
+            g_q(:, :, iq) = g_q(:, :, iq) + kp%wkp(iq)*phase*gr(:, :, ir)
+         END DO
+      END DO
+
+      ! explicit curvature gradient at the parent state, with the LO adjoints
+      grad = 0.0_dp
+      clo_bar = z_zero
+      CALL lrlosc_coulomb_kappa_grad(qs_env, kpp, ctrl, lo, store, ri, orb, op, op_range, m_q, v_q, g_q, &
+                                     para_env, grad, rd_bar_out=rdb)
+      CALL lrlosc_lo_records_adjoint(kpp, ri, orb, op, op_range, para_env, nlo, lo%c_lo, rdb, clo_bar)
+      IF (ctrl%include_xc) CALL lrlosc_xc_kappa_grad(qs_env, kpp, orb, lo%c_lo, ctrl, g_q, grad, kxc, clo_bar)
+      IF (ctrl%coulomb_head == lrlosc_head_gb) CALL head_adjoint(qs_env, kpp, lo, kappa, orb, gr, grad, clo_bar)
+      IF (unit_nr > 0) THEN
+         DO iat = 1, kp%natom
+            WRITE (unit_nr, '(T3,A,I6,3ES20.10)') "LRLOSC| forces: curvature gradient", iat, grad(:, iat)
+         END DO
+      END IF
+
+      ! E_L at fixed kappa: Cbar += (2/Nk) S P S C_lo V_k, P of the SCF 1 orbitals
+      CALL lrlosc_lo_potential(kp, lo%lo2co, kappa%kappa_r, e_l, vk)
+      DO ik = 1, nk
+         pmat = z_zero
+         DO n = 1, nmo
+            IF (kp%occ(n, ik) == 0.0_dp) CYCLE
+            CALL zgerc_like(pmat, kp%c(:, n, ik), kp%occ(n, ik))
+         END DO
+         CALL zmm('N', 'N', kp%s(:, :, ik), lo%c_lo(:, :, ik), t1)
+         CALL zmm('N', 'N', pmat, t1, t2)
+         CALL zmm('N', 'N', kp%s(:, :, ik), t2, t1)
+         CALL zmm('N', 'N', t1, vk(:, :, ik), clo_bar(:, :, ik), alpha=CMPLX(2.0_dp/REAL(nk, dp), 0.0_dp, KIND=dp), &
+                  beta=z_one)
+      END DO
+
+      ! localization response at the frozen parent MOs
+      CALL lrlosc_loc_gradient(qs_env, kpp, ctrl, lo, orb, clo_bar, grad, unit_nr)
+      IF (unit_nr > 0) THEN
+         DO iat = 1, kp%natom
+            WRITE (unit_nr, '(T3,A,I6,3ES20.10)') "LRLOSC| forces: curvature + LO response gradient", iat, &
+               grad(:, iat)
+         END DO
+      END IF
+      NULLIFY (particle_set)
+      CALL get_qs_env(qs_env, particle_set=particle_set)
+      DO iat = 1, kp%natom
+         particle_set(iat)%f(:) = particle_set(iat)%f(:) - grad(:, iat)
+      END DO
+      DEALLOCATE (lam_k, lam_r, gr, g_q, clo_bar, rdb, vk, grad, cw, pmat, t1, t2)
+      CALL timestop(handle)
+   CONTAINS
+      SUBROUTINE zgerc_like(a, x, f)
+         COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(INOUT)  :: a
+         COMPLEX(KIND=dp), DIMENSION(:), INTENT(IN)        :: x
+         REAL(KIND=dp), INTENT(IN)                         :: f
+
+         INTEGER                                           :: j
+
+         DO j = 1, SIZE(x)
+            a(:, j) = a(:, j) + f*x(:)*CONJG(x(j))
+         END DO
+      END SUBROUTINE zgerc_like
+   END SUBROUTINE lrlosc_response_forces
 
 END MODULE lrlosc_kappa_grad

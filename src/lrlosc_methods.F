@@ -41,7 +41,8 @@ MODULE lrlosc_methods
                                               lrlosc_op_overlap,&
                                               lrlosc_store_build
    USE lrlosc_forces,                   ONLY: lrlosc_relaxed_state
-   USE lrlosc_kappa_grad,               ONLY: lrlosc_debug_kappa_gradient
+   USE lrlosc_kappa_grad,               ONLY: lrlosc_debug_kappa_gradient,&
+                                              lrlosc_response_forces
    USE lrlosc_loc_grad,                 ONLY: lrlosc_debug_loc_gradient
    USE lrlosc_kp_data,                  ONLY: lrlosc_collect_kp_data,&
                                               lrlosc_mesh_index
@@ -107,8 +108,9 @@ CONTAINS
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: hk_frozen, umo, vk
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :) :: pk
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: hfull, tmpv
-      LOGICAL                                            :: have_store, macro_ok, mo_stale
+      LOGICAL                                            :: have_store, macro_ok, mo_stale, need_resp
       TYPE(lrlosc_store_type)                            :: store
+      TYPE(lrlosc_kp_type)                               :: kpp
       REAL(KIND=dp)                                      :: deig, e_frozen, e_tmp, gap_full
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: eps_macro
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: wfull
@@ -135,6 +137,7 @@ CONTAINS
 
       CALL timeset(routineN, handle)
       have_store = .FALSE.
+      need_resp = .FALSE.
       logger => cp_get_default_logger()
       unit_nr = cp_logger_get_default_io_unit(logger)
       CALL get_qs_env(qs_env, para_env=para_env)
@@ -165,11 +168,18 @@ CONTAINS
          CALL get_qs_env(qs_env, virial=virial)
          IF (virial%pv_availability) CALL cp_abort(__LOCATION__, &
             "lrLOSC2: the stress tensor of the lrLOSC2 correction is not implemented")
-         IF (.NOT. ctrl%force_neglect_response .AND. (LEN_TRIM(ctrl%lo_file_read) == 0 .OR. &
-                                                      LEN_TRIM(ctrl%kappa_file_read) == 0)) &
-            CALL cp_abort(__LOCATION__, "lrLOSC2: the nuclear responses of self-localized LOs and of "// &
-                          "the curvature are not implemented yet. Use LO_FILE_READ and KAPPA_FILE_READ "// &
-                          "(exact forces of that energy) or FORCE_NEGLECT_RESPONSE (diagnostic only)")
+         need_resp = .NOT. ctrl%force_neglect_response .AND. LEN_TRIM(ctrl%lo_file_read) == 0 .AND. &
+                     LEN_TRIM(ctrl%kappa_file_read) == 0
+         IF (need_resp .AND. .NOT. ctrl%frozen_relocalize) &
+            CALL cp_abort(__LOCATION__, "lrLOSC2: the parent-state response of self-localized LOs and of "// &
+                          "the curvature is not implemented yet. Use LO_FILE_READ and KAPPA_FILE_READ "// &
+                          "(exact forces of that energy), FROZEN_STATE_READ with FROZEN_STATE_RELOCALIZE "// &
+                          "(frozen parent MOs) or FORCE_NEGLECT_RESPONSE (diagnostic only)")
+         IF (.NOT. ctrl%force_neglect_response .AND. .NOT. need_resp .AND. &
+             (LEN_TRIM(ctrl%lo_file_read) == 0 .OR. LEN_TRIM(ctrl%kappa_file_read) == 0)) &
+            CALL cp_abort(__LOCATION__, "lrLOSC2 forces: use LO_FILE_READ together with KAPPA_FILE_READ")
+         IF (need_resp .AND. ctrl%include_xc .AND. ctrl%xc_grid == lrlosc_xc_grid_pw) CALL cp_abort(__LOCATION__, &
+            "lrLOSC2 forces with the XC curvature need XC_GRID ATOMIC (the PW kernel term needs the parent density)")
          IF (LEN_TRIM(ctrl%lo_file_read) > 0 .AND. kp%nmo /= kp%nao) CALL cp_abort(__LOCATION__, &
             "lrLOSC2: forces with LO_FILE_READ need all MOs (ADDED_MOS -1, nmo = nao)")
          IF (ctrl%inner_eps_grad > 1.0E-6_dp) &
@@ -178,6 +188,10 @@ CONTAINS
             IF (ctrl%force_neglect_response .AND. (LEN_TRIM(ctrl%lo_file_read) == 0 .OR. &
                                                    LEN_TRIM(ctrl%kappa_file_read) == 0)) THEN
                WRITE (unit_nr, '(T3,A)') "LRLOSC| forces: LO and curvature responses NEGLECTED (diagnostic)"
+            ELSE IF (need_resp) THEN
+               WRITE (unit_nr, '(T3,A)') "LRLOSC| forces: curvature and LO responses at frozen parent MOs"
+            ELSE IF (need_resp) THEN
+               WRITE (unit_nr, '(T3,A)') "LRLOSC| forces: curvature and LO responses at frozen parent MOs"
             ELSE
                WRITE (unit_nr, '(T3,A)') "LRLOSC| forces: frozen LO file and curvature file (exact)"
             END IF
@@ -287,10 +301,15 @@ CONTAINS
                                                 m_q, v_q, para_env, unit_nr)
             IF (LEN_TRIM(ctrl%frozen_state_write) > 0) &
                CALL write_frozen_state(ctrl%frozen_state_write, kp, lo, para_env)
-            DEALLOCATE (m_q, v_q)
-            CALL lrlosc_store_release(store)
-            have_store = .FALSE.
-            CALL lrlosc_basis_release(ri)
+            ! the force response needs the records, the RI matrices and the parent state
+            IF (need_resp) THEN
+               kpp = kp
+            ELSE
+               DEALLOCATE (m_q, v_q)
+               CALL lrlosc_store_release(store)
+               have_store = .FALSE.
+               CALL lrlosc_basis_release(ri)
+            END IF
          END IF
       END IF
 
@@ -351,7 +370,7 @@ CONTAINS
          END IF
          deps(:, :) = kp%eps - eps_par
       END SELECT
-      IF (have_store) THEN
+      IF (have_store .AND. .NOT. need_resp) THEN
          DEALLOCATE (m_q, v_q)
          CALL lrlosc_store_release(store)
          have_store = .FALSE.
@@ -361,7 +380,18 @@ CONTAINS
                                                                       para_env)
       ! relaxed densities: Quickstep keeps the lrLOSC2 state, its total energy and, for forces, W - A
       IF (ctrl%scf_mode == 1 .OR. ctrl%scf_mode == 4 .OR. ctrl%scf_mode == 5) &
-         CALL lrlosc_relaxed_state(qs_env, kp, lo, kappa%kappa_r, calc_forces, e_final, energy, unit_nr)
+         CALL lrlosc_relaxed_state(qs_env, kp, lo, kappa%kappa_r, calc_forces, e_final, energy, unit_nr, &
+                                   metric_term=.NOT. need_resp)
+      ! curvature and LO responses (frozen parent MOs), then the stored data can go
+      IF (need_resp) THEN
+         CALL lrlosc_response_forces(qs_env, kp, kpp, ctrl, lo, kappa, store, ri, orb, op, op_range, m_q, v_q, &
+                                     para_env, unit_nr)
+         DEALLOCATE (m_q, v_q)
+         CALL lrlosc_store_release(store)
+         have_store = .FALSE.
+         CALL lrlosc_basis_release(ri)
+         CALL lrlosc_kp_release(kpp)
+      END IF
 
       ! full-H spectrum of the frozen-density modes: eigenvalues of diag(eps_parent) + <m|V(k)|n>
       gap_full = 0.0_dp

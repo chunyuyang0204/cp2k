@@ -43,7 +43,8 @@ MODULE lrlosc_xc_grad
                                               section_vals_val_get
    USE kinds,                           ONLY: dp
    USE lrlosc_integrals,                ONLY: lrlosc_basis_type
-   USE lrlosc_linalg,                   ONLY: z_zero,&
+   USE lrlosc_linalg,                   ONLY: z_one,&
+                                              z_zero,&
                                               zmm
    USE lrlosc_types,                    ONLY: lrlosc_control_type,&
                                               lrlosc_kp_type,&
@@ -106,8 +107,9 @@ CONTAINS
 !> \param g_q (nlo, nlo, nq) weights (Hermitian part used)
 !> \param grad (3, natom), accumulated
 !> \param kval K evaluated on the same quadrature
+!> \param clo_bar optional (nao, nlo, nk), accumulated: adjoint of C_lo (LO fields lo = AO C_lo)
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_xc_kappa_grad(qs_env, kp, orb, c_lo, ctrl, g_q, grad, kval)
+   SUBROUTINE lrlosc_xc_kappa_grad(qs_env, kp, orb, c_lo, ctrl, g_q, grad, kval, clo_bar)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_basis_type), INTENT(IN)                :: orb
@@ -115,11 +117,13 @@ CONTAINS
       TYPE(lrlosc_control_type), INTENT(IN)              :: ctrl
       REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT)      :: grad
       REAL(KIND=dp), INTENT(OUT)                         :: kval
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(INOUT), &
+         OPTIONAL                                        :: clo_bar
 
       CHARACTER(len=*), PARAMETER :: routineN = 'lrlosc_xc_kappa_grad'
 
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: fr, psi, psib, rb, rg, rq, xb
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: ao, g, hs, lo, lob
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: ao, cbl, cbt, g, hs, lo, lob
       INTEGER                                            :: handle, i, ib, ik, ikq, ip, iq, ist, ix, &
                                                             ismooth, iy, iz, natom, nao, nb, ncomp, &
                                                             nk, nlo, nocc, npt, o, ox, oy, p
@@ -178,15 +182,18 @@ CONTAINS
       fval = 0.0_dp
       hre = 0.0_dp
       gl = 0.0_dp
+      ALLOCATE (cbt(nao, nlo, nk))
+      cbt = z_zero
 
       ! (a) LO products: integrand, H, product adjoints rb = 2 w f (rho g), LO-field adjoints lob
 !$OMP PARALLEL DEFAULT(NONE) &
 !$OMP SHARED(npt, nk, nao, nlo, natom, ncomp, gga, kp, orb, cells, xyz, wts, c_lo, g, fker, fval, hre, &
-!$OMP        owner, gl) &
-!$OMP PRIVATE(ib, nb, ik, ikq, iq, ix, iy, ip, p, o, ox, oy, ao, hs, lo, lob, rq, rg, fr, rb, xb, gt)
+!$OMP        owner, gl, cbt) &
+!$OMP PRIVATE(ib, nb, ik, ikq, iq, ix, iy, ip, p, o, ox, oy, ao, hs, lo, lob, rq, rg, fr, rb, xb, gt, cbl)
       ALLOCATE (ao(bs, nao, 4), hs(bs, nao, 6), lo(4*bs, nlo, nk), lob(4*bs, nlo, nk), rq(4*bs, nlo), &
-                rg(4*bs, nlo), fr(4*bs, nlo), rb(4*bs, nlo), xb(bs, nao), gt(3, natom))
+                rg(4*bs, nlo), fr(4*bs, nlo), rb(4*bs, nlo), xb(bs, nao), gt(3, natom), cbl(nao, nlo, nk))
       gt = 0.0_dp
+      cbl = z_zero
 !$OMP DO SCHEDULE(DYNAMIC)
       DO ib = 1, npt, bs
          nb = MIN(bs, npt - ib + 1)
@@ -258,14 +265,17 @@ CONTAINS
                o = (ix - 1)*bs
                CALL zmm('N', 'C', lob(o + 1:o + nb, :, ik), c_lo(:, :, ik), xb(1:nb, :))
                CALL explicit_accumulate(kp, ix, nb, ib, xb, ao, hs, owner, gt)
+               ! lo = ao C_lo: Cbar += ao^H lob
+               CALL zmm('C', 'N', ao(1:nb, :, ix), lob(o + 1:o + nb, :, ik), cbl(:, :, ik), beta=z_one)
             END DO
          END DO
       END DO
 !$OMP END DO
 !$OMP CRITICAL(lrlosc_xc_grad_add)
       gl = gl + gt
+      cbt = cbt + cbl
 !$OMP END CRITICAL(lrlosc_xc_grad_add)
-      DEALLOCATE (ao, hs, lo, lob, rq, rg, fr, rb, xb, gt)
+      DEALLOCATE (ao, hs, lo, lob, rq, rg, fr, rb, xb, gt, cbl)
 !$OMP END PARALLEL
 
       ! (b) kernel response to the parent density, T_z = sum_xy Re H_xy d f_xy / d rho4_z
@@ -285,6 +295,9 @@ CONTAINS
          END DO
       END DO
       DEALLOCATE (rp, fp, del)
+      CALL para_env%sum(cbt)
+      IF (PRESENT(clo_bar)) clo_bar(:, :, :) = clo_bar + cbt
+      DEALLOCATE (cbt)
       IF (pw) THEN
          CALL pw_kernel_force(qs_env, xc_section, tz, gga, gl)
          kval = SUM(wts*fval)

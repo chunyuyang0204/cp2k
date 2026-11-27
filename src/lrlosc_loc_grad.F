@@ -39,6 +39,7 @@ MODULE lrlosc_loc_grad
                                               lrlosc_loc_blocks,&
                                               lrlosc_loc_space
    USE lrlosc_types,                    ONLY: lrlosc_control_type,&
+                                              lrlosc_kp_release,&
                                               lrlosc_kp_type,&
                                               lrlosc_lo_type
    USE mathconstants,                   ONLY: twopi
@@ -94,9 +95,14 @@ CONTAINS
       REAL(KIND=dp)                                      :: op_range
       TYPE(coulomb_operator_type)                        :: op
       TYPE(lrlosc_basis_type)                            :: minb
+      TYPE(lrlosc_kp_type)                               :: kpl
 
       CALL timeset(routineN, handle)
-      IF (.NOT. ALLOCATED(lo%order)) CPABORT("lrLOSC2 localization gradient: no self-localized LOs")
+      IF (.NOT. ALLOCATED(lo%loc_full)) CPABORT("lrLOSC2 localization gradient: no self-localized LOs")
+      ! the MO coordinates of the localization (the time-reversal gauge may have changed kp%c since)
+      kpl = kp
+      kpl%c(:, :, :) = lo%loc_c
+      kpl%eps(:, :) = lo%loc_eps
       nk = kp%nk
       nao = kp%nao
       nmo = kp%nmo
@@ -116,17 +122,17 @@ CONTAINS
       DO iat = 1, kp%natom
          iao_atom(minb%first(iat):minb%first(iat) + minb%nsgf(iat) - 1) = iat
       END DO
-      CALL lrlosc_iao_coefficients(kp, smin, som, iao)
+      CALL lrlosc_iao_coefficients(kpl, smin, som, iao)
       ALLOCATE (w(niao, nmo, nk), b(nmo, nact, nk), fr(nmo, MAX(nfroz, 1), nk))
-      CALL lrlosc_loc_space(kp, iao, 1.0E10_dp, w, b, fr)
+      CALL lrlosc_loc_space(kpl, iao, 1.0E10_dp, w, b, fr)
       CALL lrlosc_loc_blocks(ctrl, nocc, nact, nblock, blocks)
 
-      ! unsorted full(k) = lo2co^H and its adjoint full_bar = C^H clo_bar
+      ! unsorted full(k) and its adjoint full_bar = C^H clo_bar (C_lo(:, j) = C full(:, order(j)))
       ALLOCATE (full(nmo, nmo, nk), fullbar(nmo, nmo, nk), tmp(nmo, nmo))
+      full(:, :, :) = lo%loc_full
       DO ik = 1, nk
-         CALL zmm('C', 'N', kp%c(:, :, ik), clo_bar(:, :, ik), tmp)
+         CALL zmm('C', 'N', kpl%c(:, :, ik), clo_bar(:, :, ik), tmp)
          DO j = 1, nmo
-            full(:, lo%order(j), ik) = CONJG(lo%lo2co(j, :, ik))
             fullbar(:, lo%order(j), ik) = tmp(:, j)
          END DO
       END DO
@@ -146,7 +152,7 @@ CONTAINS
             CALL zmm('C', 'N', b(:, c0:c1, ik), fullbar(:, c0:c1, ik), ubar(:, :, ik))
             CALL zmm('N', 'C', fullbar(:, c0:c1, ik), u(:, :, ik), bbar(:, c0:c1, ik), beta=z_one)
          END DO
-         CALL lrlosc_loc_block_response(kp, ctrl, w, b(:, c0:c1, :), iao_atom, u, ubar, wbar, &
+         CALL lrlosc_loc_block_response(kpl, ctrl, w, b(:, c0:c1, :), iao_atom, u, ubar, wbar, &
                                         bbar(:, c0:c1, :), unit_nr)
          DEALLOCATE (u, ubar)
       END DO
@@ -169,7 +175,7 @@ CONTAINS
          IF (nfroz > 0) THEN
             y(:, :) = fr(nocc + 1:nmo, 1:nfroz, ik)
             fbar(:, :) = fullbar(nocc + 1:nmo, nact + 1:nmo, ik)
-            CALL complement_adjoint(y, kp%eps(nocc + 1:nmo, ik), pproj, fbar, pibar)
+            CALL complement_adjoint(y, kpl%eps(nocc + 1:nmo, ik), pproj, fbar, pibar)
          END IF
          ! M = C_vir^H S IAO (nvir, niao): dPi = (1 - Pi) dM M^+ + h.c.,
          ! Mbar = (1 - Pi)(Pibar + Pibar^H) (M^+)^H, (M^+)^H = B_v (B_v^H M M^H B_v)^-1 B_v^H M
@@ -187,8 +193,8 @@ CONTAINS
             wbar(:, nocc + 1:nmo, ik) = wbar(:, nocc + 1:nmo, ik) + CONJG(TRANSPOSE(mbar))
          END IF
          ! W = IAO^H S C: IAObar = S C Wbar^H, Sbar += IAO Wbar C^H
-         CALL w_adjoint(kp%s(:, :, ik), kp%c(:, :, ik), iao(:, :, ik), wbar(:, :, ik), abar, s_bar(:, :, ik))
-         CALL iao_adjoint(kp%c(:, 1:nocc, ik), kp%s(:, :, ik), smin(:, :, ik), som(:, :, ik), abar, &
+         CALL w_adjoint(kp%s(:, :, ik), kpl%c(:, :, ik), iao(:, :, ik), wbar(:, :, ik), abar, s_bar(:, :, ik))
+         CALL iao_adjoint(kpl%c(:, 1:nocc, ik), kp%s(:, :, ik), smin(:, :, ik), som(:, :, ik), abar, &
                           s_bar(:, :, ik), smin_bar(:, :, ik), som_bar(:, :, ik))
       END DO
       DEALLOCATE (bv, bvbar, pibar, pproj, mm, pinv, mbar, tmp, tmp2, y, fbar, abar)
@@ -199,6 +205,7 @@ CONTAINS
 
       DEALLOCATE (smin, som, iao, iao_atom, w, b, fr, full, fullbar, wbar, bbar, s_bar, smin_bar, som_bar)
       CALL lrlosc_basis_release(minb)
+      CALL lrlosc_kp_release(kpl)
       CALL timestop(handle)
    END SUBROUTINE lrlosc_loc_gradient
 

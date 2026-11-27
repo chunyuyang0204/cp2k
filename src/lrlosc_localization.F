@@ -191,6 +191,13 @@ CONTAINS
          CALL release_problem(prob)
       END DO
       IF (nfroz > 0) full(:, nact + 1:nmo, :) = fr(:, 1:nfroz, :)
+      IF (ALLOCATED(lo%loc_c)) DEALLOCATE (lo%loc_c)
+      IF (ALLOCATED(lo%loc_full)) DEALLOCATE (lo%loc_full)
+      IF (ALLOCATED(lo%loc_eps)) DEALLOCATE (lo%loc_eps)
+      ALLOCATE (lo%loc_c(kp%nao, nmo, nk), lo%loc_full(nmo, nmo, nk), lo%loc_eps(nmo, nk))
+      lo%loc_c(:, :, :) = kp%c
+      lo%loc_eps(:, :) = kp%eps
+      lo%loc_full(:, :, :) = full
 
       ! common sorting by the k-averaged parent Fock expectation
       ALLOCATE (emean(nmo), order(nmo))

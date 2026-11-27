@@ -46,6 +46,7 @@ MODULE lrlosc_kappa_grad
    USE lrlosc_store,                    ONLY: lrlosc_pair,&
                                               lrlosc_store_load_t,&
                                               lrlosc_store_type
+   USE lrlosc_xc_grad,                  ONLY: lrlosc_xc_kappa_grad
    USE lrlosc_types,                    ONLY: lrlosc_control_type,&
                                               lrlosc_degen_none,&
                                               lrlosc_head_gb,&
@@ -286,15 +287,15 @@ CONTAINS
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: cz
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: g_q, xbar
       INTEGER                                            :: handle, i, iat, ik, iq, ir, j, nk, nlo
-      REAL(KIND=dp)                                      :: kpart, kval, op_range_s
+      REAL(KIND=dp)                                      :: kpart, kval, kxc, op_range_s
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: wm, wv, zbar
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: grad
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: gr
       TYPE(coulomb_operator_type)                        :: op_s
 
       CALL timeset(routineN, handle)
-      IF (ctrl%include_xc) CALL cp_abort(__LOCATION__, &
-         "lrLOSC2 DEBUG_KAPPA_GRADIENT: the XC curvature gradient is not implemented yet (INCLUDE_XC F)")
+      IF (ctrl%debug_kappa_part == 3 .AND. .NOT. ctrl%include_xc) CALL cp_abort(__LOCATION__, &
+         "lrLOSC2 DEBUG_KAPPA_PART 3 (XC only) needs INCLUDE_XC")
       nk = kp%nk
       nlo = lo%nlo
       ALLOCATE (gr(nlo, nlo, nk), g_q(nlo, nlo, nk), grad(3, kp%natom), zbar(nlo))
@@ -315,9 +316,22 @@ CONTAINS
          END DO
       END DO
       grad = 0.0_dp
-      CALL lrlosc_coulomb_kappa_grad(qs_env, kp, ctrl, lo, store, ri, orb, op, op_range, m_q, v_q, g_q, &
-                                     para_env, grad, part=ctrl%debug_kappa_part, kpart=kpart)
-      IF (ctrl%debug_kappa_part /= 0) kval = kpart
+      IF (ctrl%debug_kappa_part /= 3) THEN
+         CALL lrlosc_coulomb_kappa_grad(qs_env, kp, ctrl, lo, store, ri, orb, op, op_range, m_q, v_q, g_q, &
+                                        para_env, grad, part=ctrl%debug_kappa_part, kpart=kpart)
+         IF (ctrl%debug_kappa_part /= 0) kval = kpart
+      END IF
+      IF (ctrl%include_xc .AND. (ctrl%debug_kappa_part == 0 .OR. ctrl%debug_kappa_part == 3)) THEN
+         CALL lrlosc_xc_kappa_grad(qs_env, kp, orb, lo%c_lo, ctrl, g_q, grad, kpart)
+         ! the same functional from the forward curvature, Re sum_q <Herm G_q, kappa_xc^q>
+         kxc = 0.0_dp
+         DO iq = 1, nk
+            kxc = kxc + 0.5_dp*REAL(SUM(CONJG(g_q(:, :, iq) + CONJG(TRANSPOSE(g_q(:, :, iq))))*kappa%xc_q(:, :, iq)), dp)
+         END DO
+         IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,T46,2ES17.8)') "LRLOSC| debug K_xc forward / gradient grid", &
+            kxc, kpart
+         IF (ctrl%debug_kappa_part == 3) kval = kxc
+      END IF
       ! screened head through the LO charges z_i = mean_k (C_lo^H S_k C_lo)_ii
       IF (ctrl%coulomb_head == lrlosc_head_gb .AND. ctrl%debug_kappa_part == 0) THEN
          DO i = 1, nlo

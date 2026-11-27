@@ -55,7 +55,8 @@ MODULE lrlosc_methods
         lrlosc_kappa_type, lrlosc_kp_release, lrlosc_kp_type, lrlosc_lo_release, lrlosc_lo_type, &
         lrlosc_metric_overlap, lrlosc_xc_grid_atomic, lrlosc_xc_grid_auto, lrlosc_xc_grid_pw, &
         lrlosc_diel_input, lrlosc_diel_parent_rpa
-   USE lrlosc_scf,                      ONLY: lrlosc_density_scf
+   USE lrlosc_scf,                      ONLY: lrlosc_commit_orbitals,&
+                                              lrlosc_density_scf
    USE lrlosc_xc,                       ONLY: lrlosc_xc_curvature
    USE integral_library_types,          ONLY: coulomb_operator_type
    USE lrlosc_store,                    ONLY: lrlosc_store_add_gauge,&
@@ -102,12 +103,12 @@ CONTAINS
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: iao, m_q, smin, som, sorb, v_q
       INTEGER                                            :: handle, i, iat, ik, iunit, n, nocc, unit_nr
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: iao_atom
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: umo, vk
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: hk_frozen, umo, vk
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :) :: pk
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: hfull, tmpv
       LOGICAL                                            :: have_store, macro_ok, mo_stale
       TYPE(lrlosc_store_type)                            :: store
-      REAL(KIND=dp)                                      :: deig, e_tmp, gap_full
+      REAL(KIND=dp)                                      :: deig, e_frozen, e_tmp, gap_full
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: eps_macro
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: wfull
       INTEGER                                            :: ikind
@@ -220,6 +221,14 @@ CONTAINS
          CALL read_frozen_state(ctrl%frozen_state_read, kp, lo, para_env)
          IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,A)') "LRLOSC| frozen MO/LO coefficients read from ", &
             TRIM(ctrl%frozen_state_read)
+         ! the plane-wave XC kernel reads the Quickstep density: rebuild P(R) and rho from the frozen MOs
+         IF (ctrl%include_xc .AND. ctrl%xc_grid == lrlosc_xc_grid_pw) THEN
+            ALLOCATE (hk_frozen(kp%nao, kp%nao, kp%nk))
+            CALL lrlosc_commit_orbitals(qs_env, kp, hk_frozen, e_frozen)
+            DEALLOCATE (hk_frozen)
+            IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,T56,F25.12)') &
+               "LRLOSC| density rebuilt from the frozen MOs, E_DFA", e_frozen
+         END IF
       ELSE IF (LEN_TRIM(ctrl%lo_file_read) > 0) THEN
          CALL read_lo_file(ctrl%lo_file_read, kp, lo, para_env)
          IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,A)') "LRLOSC| localized orbitals read from ", &

@@ -86,7 +86,8 @@ MODULE lrlosc_xc
       REAL(KIND=dp), DIMENSION(:, :, :), POINTER :: p => NULL()
    END TYPE deriv_ptr_type
 
-   PUBLIC :: lrlosc_xc_curvature, lrlosc_bloch_ao, lrlosc_cells_within
+   PUBLIC :: lrlosc_xc_curvature, lrlosc_bloch_ao, lrlosc_cells_within, lrlosc_xc_atomic_points, &
+             lrlosc_xc_point_kernel, lrlosc_xc_density_on_points, lrlosc_xc_pw_points
 
 CONTAINS
 
@@ -136,11 +137,11 @@ CONTAINS
 
       ! quadrature points (this rank's share), weights and the 4 x 4 kernel at every point
       IF (ctrl%xc_grid == lrlosc_xc_grid_atomic) THEN
-         CALL atomic_points(kp, para_env, ctrl%xc_nrad, ctrl%xc_nang, xyz, wts)
+         CALL lrlosc_xc_atomic_points(kp, para_env, ctrl%xc_nrad, ctrl%xc_nang, MAXVAL(orb%radius), xyz, wts)
          npt = SIZE(wts)
          ALLOCATE (rho4(4, npt), fker(4, 4, npt))
-         CALL density_on_points(kp, orb, xyz, rho4)
-         CALL point_kernel(xc_section, rho4, fker, gga)
+         CALL lrlosc_xc_density_on_points(kp, orb, xyz, rho4)
+         CALL lrlosc_xc_point_kernel(xc_section, rho4, fker, gga)
          vol = SUM(wts)
          nel = 2.0_dp*SUM(wts*rho4(1, :))
          CALL para_env%sum(vol)
@@ -153,7 +154,7 @@ CONTAINS
          END IF
          DEALLOCATE (rho4)
       ELSE
-         CALL pw_points_and_kernel(qs_env, xc_section, xyz, wts, fker, gga)
+         CALL lrlosc_xc_pw_points(qs_env, xc_section, xyz, wts, fker, gga)
          npt = SIZE(wts)
       END IF
 
@@ -247,14 +248,17 @@ CONTAINS
 !> \param wts ...
 !> \param fker ...
 !> \param gga ...
+!> \param rho4 optional (4, npt): rho_a and the grad rho_a of the XC module at the points
 ! **************************************************************************************************
-   SUBROUTINE pw_points_and_kernel(qs_env, xc_section, xyz, wts, fker, gga)
+   SUBROUTINE lrlosc_xc_pw_points(qs_env, xc_section, xyz, wts, fker, gga, rho4)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(section_vals_type), POINTER                   :: xc_section
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: xyz
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: wts
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: fker
       LOGICAL, INTENT(OUT)                               :: gga
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :), &
+         OPTIONAL                                        :: rho4
 
       INTEGER                                            :: i, ip, j, k, m, npt
       INTEGER, DIMENSION(2, 3)                           :: bo
@@ -291,6 +295,7 @@ CONTAINS
       bo = rho_r(1)%pw_grid%bounds_local
       npt = PRODUCT(bo(2, :) - bo(1, :) + 1)
       ALLOCATE (xyz(3, npt), wts(npt), fker(4, 4, npt))
+      IF (PRESENT(rho4)) ALLOCATE (rho4(4, npt))
       wts(:) = rho_r(1)%pw_grid%dvol
       ip = 0
       DO k = bo(1, 3), bo(2, 3)
@@ -306,6 +311,7 @@ CONTAINS
                gvec = 0.0_dp
                IF (gga) gvec = [drhoa(1)%array(i, j, k), drhoa(2)%array(i, j, k), drhoa(3)%array(i, j, k)]
                CALL assemble_kernel(v, gvec, drho_cut, gga, fker(:, :, ip))
+               IF (PRESENT(rho4)) rho4(:, ip) = [rho_r2(1)%array(i, j, k), gvec]
             END DO
          END DO
       END DO
@@ -315,7 +321,7 @@ CONTAINS
          CALL pw_pool%give_back_pw(rho_r2(i))
       END DO
       DEALLOCATE (rho_r2)
-   END SUBROUTINE pw_points_and_kernel
+   END SUBROUTINE lrlosc_xc_pw_points
 
 ! **************************************************************************************************
 !> \brief Derivative arrays of the kernel: (ra,ra) (ra,r) (r,r) (ra,ga) (r,ga) (ra,g) (r,g) (ga,ga)
@@ -416,7 +422,7 @@ CONTAINS
 !> \param fker ...
 !> \param gga ...
 ! **************************************************************************************************
-   SUBROUTINE point_kernel(xc_section, rho4, fker, gga)
+   SUBROUTINE lrlosc_xc_point_kernel(xc_section, rho4, fker, gga)
       TYPE(section_vals_type), POINTER                   :: xc_section
       REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: rho4
       REAL(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)     :: fker
@@ -471,7 +477,7 @@ CONTAINS
       DEALLOCATE (rho, drho, tau)
       CALL xc_rho_set_release(rho_set)
       CALL xc_dset_release(deriv_set)
-   END SUBROUTINE point_kernel
+   END SUBROUTINE lrlosc_xc_point_kernel
 
 ! **************************************************************************************************
 !> \brief Parent alpha density rho_a = (1/Nk) sum_k sum_occ |psi|^2 and its gradient at points
@@ -480,7 +486,7 @@ CONTAINS
 !> \param xyz ...
 !> \param rho4 (4, npt)
 ! **************************************************************************************************
-   SUBROUTINE density_on_points(kp, orb, xyz, rho4)
+   SUBROUTINE lrlosc_xc_density_on_points(kp, orb, xyz, rho4)
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_basis_type), INTENT(IN)                :: orb
       REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: xyz
@@ -526,7 +532,7 @@ CONTAINS
       DEALLOCATE (ao, psi)
 !$OMP END PARALLEL
       DEALLOCATE (cells)
-   END SUBROUTINE density_on_points
+   END SUBROUTINE lrlosc_xc_density_on_points
 
 ! **************************************************************************************************
 !> \brief Becke-partitioned atomic quadrature of one cell: for every atom of the home cell a radial
@@ -536,15 +542,25 @@ CONTAINS
 !> \param para_env ...
 !> \param nrad ...
 !> \param nang ...
+!> \param rcut_ao radial extent of every atomic grid (largest AO radius)
 !> \param xyz ...
 !> \param wts ...
+!> \param owner optional: home-cell atom each point is attached to (it moves with that atom)
+!> \param fval optional integrand values at this rank's points (same order); with grad, accumulates
+!>        sum_p fval_p d w_p / d R_atom, the point positions moving with their owner atoms
+!> \param grad (3, natom)
 ! **************************************************************************************************
-   SUBROUTINE atomic_points(kp, para_env, nrad, nang, xyz, wts)
+   SUBROUTINE lrlosc_xc_atomic_points(kp, para_env, nrad, nang, rcut_ao, xyz, wts, owner, fval, grad)
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(mp_para_env_type), POINTER                    :: para_env
       INTEGER, INTENT(IN)                                :: nrad, nang
+      REAL(KIND=dp), INTENT(IN)                          :: rcut_ao
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: xyz
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: wts
+      INTEGER, ALLOCATABLE, DIMENSION(:), OPTIONAL       :: owner
+      REAL(KIND=dp), DIMENSION(:), INTENT(IN), OPTIONAL  :: fval
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT), &
+         OPTIONAL                                        :: grad
 
       REAL(KIND=dp), PARAMETER                           :: rmap = 1.0_dp, wtiny = 1.0E-16_dp
 
@@ -552,11 +568,14 @@ CONTAINS
                                                             il, img, ir, n, na, ncand, nimg, pass
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: cand
       INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: cells
-      REAL(KIND=dp)                                      :: dmin, dnn, mu, p, pa, psum, rcut, rimg, &
-                                                            theta, wr, x
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: dist, pc, rr, wrad
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: rimgs
-      REAL(KIND=dp), DIMENSION(3)                        :: r
+      REAL(KIND=dp)                                      :: dc, mu, pa, psum, q, rcut, rimg, rsw1, &
+                                                            rsw2, t, theta, wr, x
+      LOGICAL                                            :: do_force
+      INTEGER                                            :: ac, ad, ee, icen
+      REAL(KIND=dp)                                      :: coef, rcd, w0
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: dist, dsig, pc, qc, rr, sig, wrad
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: dpa, dpc, dps, rimgs, smat
+      REAL(KIND=dp), DIMENSION(3)                        :: dmu_c, dmu_d, dmu_r, ecd, r, uc, ud
 
       ! radial quadrature for int_0^inf g(r) r^2 dr
       ALLOCATE (rr(nrad), wrad(nrad))
@@ -569,24 +588,16 @@ CONTAINS
       il = get_number_of_lebedev_grid(n=nang)
       na = lebedev_grid(il)%n
 
-      ! nearest-neighbour distance and all periodic images that can matter
-      CALL lrlosc_cells_within(kp%hmat, 3.0_dp*SQRT(SUM(kp%hmat**2)), cells)
-      dnn = HUGE(1.0_dp)
-      DO iat = 1, kp%natom
-         DO icell = 1, SIZE(cells, 2)
-            DO c = 1, kp%natom
-               IF (c == iat .AND. ALL(cells(:, icell) == 0)) CYCLE
-               r = kp%ratom(:, c) + MATMUL(kp%hmat, REAL(cells(:, icell), dp)) - kp%ratom(:, iat)
-               dnn = MIN(dnn, NORM2(r))
-            END DO
-         END DO
-      END DO
-      rcut = 4.0_dp*dnn + 4.0_dp
-      rimg = rcut + 6.0_dp*dnn + MAXVAL([(NORM2(kp%ratom(:, i)), i=1, kp%natom)])
-      DEALLOCATE (cells)
+      ! The quadrature is a smooth function of the atoms (needed for forces): fixed radial extent
+      ! rcut (largest AO radius), and each image's fuzzy cell switched off smoothly (C2) between
+      ! rsw1 and rsw2 = rcut from the point instead of a hard neighbour cut.
+      rcut = rcut_ao
+      rsw2 = rcut
+      rsw1 = 0.6_dp*rcut
+      rimg = rsw2 + rcut + MAXVAL([(NORM2(kp%ratom(:, i)), i=1, kp%natom)])
       CALL lrlosc_cells_within(kp%hmat, rimg, cells)
       nimg = kp%natom*SIZE(cells, 2)
-      ALLOCATE (rimgs(3, nimg), dist(nimg), cand(nimg), pc(nimg))
+      ALLOCATE (rimgs(3, nimg), dist(nimg), cand(nimg), pc(nimg), qc(nimg), sig(nimg), dsig(nimg), smat(1, 1))
       img = 0
       DO icell = 1, SIZE(cells, 2)
          DO c = 1, kp%natom
@@ -595,6 +606,8 @@ CONTAINS
          END DO
       END DO
 
+      do_force = PRESENT(fval) .AND. PRESENT(grad)
+      IF (do_force) ALLOCATE (dpa(3, kp%natom), dps(3, kp%natom), dpc(3, kp%natom))
       DO pass = 1, 2
          n = 0
          icount = 0
@@ -605,47 +618,112 @@ CONTAINS
                   icount = icount + 1
                   IF (MODULO(icount - 1, para_env%num_pe) /= para_env%mepos) CYCLE
                   r = kp%ratom(:, iat) + rr(ir)*lebedev_grid(il)%r(:, iang)
-                  ! Becke fuzzy cells over the nearby images; the centre atom is image "iat" of cell 0
-                  DO img = 1, nimg
-                     dist(img) = NORM2(r - rimgs(:, img))
-                  END DO
-                  dmin = MINVAL(dist)
-                  IF (rr(ir) > dmin + 3.0_dp*dnn) CYCLE
+                  ! fuzzy cells P_c = sig(|r-R_c|) prod_d s(mu_cd) over the images within the switch
+                  ! radius; the centre atom is image "iat" of cell 0
                   ncand = 0
+                  icen = 0
                   DO img = 1, nimg
-                     IF (dist(img) <= dmin + 3.0_dp*dnn) THEN
-                        ncand = ncand + 1
-                        cand(ncand) = img
-                     END IF
+                     dc = NORM2(r - rimgs(:, img))
+                     IF (dc >= rsw2) CYCLE
+                     ncand = ncand + 1
+                     cand(ncand) = img
+                     dist(ncand) = dc
+                     t = MAX(0.0_dp, (dc - rsw1)/(rsw2 - rsw1))
+                     sig(ncand) = 1.0_dp - t**3*(10.0_dp - 15.0_dp*t + 6.0_dp*t**2)
+                     dsig(ncand) = -30.0_dp*t**2*(1.0_dp - t)**2/(rsw2 - rsw1)
+                     IF (NORM2(rimgs(:, img) - kp%ratom(:, iat)) < 1.0E-10_dp) icen = ncand
                   END DO
+                  IF (icen == 0) CYCLE
+                  IF (SIZE(smat, 1) < ncand) THEN
+                     DEALLOCATE (smat)
+                     ALLOCATE (smat(ncand, ncand))
+                  END IF
                   psum = 0.0_dp
-                  pa = 0.0_dp
                   DO cc = 1, ncand
-                     p = 1.0_dp
+                     q = 1.0_dp
                      DO dd = 1, ncand
                         IF (dd == cc) CYCLE
-                        mu = (dist(cand(cc)) - dist(cand(dd)))/NORM2(rimgs(:, cand(cc)) - rimgs(:, cand(dd)))
-                        p = p*becke_s(mu)
-                        IF (p == 0.0_dp) EXIT
+                        mu = (dist(cc) - dist(dd))/NORM2(rimgs(:, cand(cc)) - rimgs(:, cand(dd)))
+                        smat(cc, dd) = becke_s(mu)
+                        q = q*smat(cc, dd)
                      END DO
-                     pc(cc) = p
-                     psum = psum + p
-                     IF (NORM2(rimgs(:, cand(cc)) - kp%ratom(:, iat)) < 1.0E-10_dp) pa = p
+                     qc(cc) = q
+                     pc(cc) = sig(cc)*q
+                     psum = psum + pc(cc)
                   END DO
-                  IF (psum <= 0.0_dp) CYCLE
-                  wr = wrad(ir)*4.0_dp*pi*lebedev_grid(il)%w(iang)*pa/psum
+                  pa = pc(icen)
+                  IF (psum <= 0.0_dp .OR. pa <= 0.0_dp) CYCLE
+                  w0 = wrad(ir)*4.0_dp*pi*lebedev_grid(il)%w(iang)
+                  wr = w0*pa/psum
                   IF (wr < wtiny) CYCLE
                   n = n + 1
                   IF (pass == 2) THEN
                      xyz(:, n) = r
                      wts(n) = wr
+                     IF (PRESENT(owner)) owner(n) = iat
+                     IF (do_force) THEN
+                        ! w = w0 P_A / sum_c P_c, mu_cd = (|r-R_c| - |r-R_d|)/|R_c-R_d|;
+                        ! r moves with atom iat, image R_c with its atom
+                        dps = 0.0_dp
+                        dpa = 0.0_dp
+                        DO cc = 1, ncand
+                           dpc = 0.0_dp
+                           ac = MODULO(cand(cc) - 1, kp%natom) + 1
+                           uc = (r - rimgs(:, cand(cc)))/dist(cc)
+                           DO dd = 1, ncand
+                              IF (dd == cc) CYCLE
+                              ad = MODULO(cand(dd) - 1, kp%natom) + 1
+                              ! prod_{e /= c, d} s(mu_ce)
+                              IF (smat(cc, dd) > 1.0E-100_dp) THEN
+                                 coef = qc(cc)/smat(cc, dd)
+                              ELSE
+                                 coef = 1.0_dp
+                                 DO ee = 1, ncand
+                                    IF (ee == cc .OR. ee == dd) CYCLE
+                                    coef = coef*smat(cc, ee)
+                                 END DO
+                              END IF
+                              IF (coef == 0.0_dp) CYCLE
+                              ecd = rimgs(:, cand(cc)) - rimgs(:, cand(dd))
+                              rcd = NORM2(ecd)
+                              ecd = ecd/rcd
+                              mu = (dist(cc) - dist(dd))/rcd
+                              coef = coef*becke_ds(mu)*sig(cc)
+                              ud = (r - rimgs(:, cand(dd)))/dist(dd)
+                              dmu_r = (uc - ud)/rcd
+                              dmu_c = -uc/rcd - mu*ecd/rcd
+                              dmu_d = ud/rcd + mu*ecd/rcd
+                              dpc(:, iat) = dpc(:, iat) + coef*dmu_r
+                              dpc(:, ac) = dpc(:, ac) + coef*dmu_c
+                              dpc(:, ad) = dpc(:, ad) + coef*dmu_d
+                           END DO
+                           ! switch: d sig = sig' (u_c . dr - u_c . dR_c)
+                           dpc(:, iat) = dpc(:, iat) + qc(cc)*dsig(cc)*uc
+                           dpc(:, ac) = dpc(:, ac) - qc(cc)*dsig(cc)*uc
+                           dps = dps + dpc
+                           IF (icen == cc) dpa = dpc
+                        END DO
+                        grad(:, :) = grad + fval(n)*w0*(dpa*psum - pa*dps)/psum**2
+                     END IF
                   END IF
                END DO
             END DO
          END DO
-         IF (pass == 1) ALLOCATE (xyz(3, n), wts(n))
+         IF (pass == 1) THEN
+            IF (ALLOCATED(xyz)) DEALLOCATE (xyz)
+            IF (ALLOCATED(wts)) DEALLOCATE (wts)
+            ALLOCATE (xyz(3, n), wts(n))
+            IF (PRESENT(owner)) THEN
+               IF (ALLOCATED(owner)) DEALLOCATE (owner)
+               ALLOCATE (owner(n))
+            END IF
+            IF (do_force) THEN
+               IF (SIZE(fval) /= n) CALL cp_abort(__LOCATION__, "lrLOSC2 XC grid: point set changed")
+            END IF
+         END IF
       END DO
-      DEALLOCATE (rr, wrad, cells, rimgs, dist, cand, pc)
+      IF (do_force) DEALLOCATE (dpa, dps, dpc)
+      DEALLOCATE (rr, wrad, cells, rimgs, dist, cand, pc, qc, sig, dsig, smat)
    CONTAINS
       PURE FUNCTION becke_s(m) RESULT(s)
          REAL(KIND=dp), INTENT(IN)                       :: m
@@ -658,7 +736,17 @@ CONTAINS
          f = 1.5_dp*f - 0.5_dp*f**3
          s = 0.5_dp*(1.0_dp - f)
       END FUNCTION becke_s
-   END SUBROUTINE atomic_points
+      PURE FUNCTION becke_ds(m) RESULT(ds)
+         REAL(KIND=dp), INTENT(IN)                       :: m
+         REAL(KIND=dp)                                   :: ds
+
+         REAL(KIND=dp)                                   :: f1, f2
+
+         f1 = 1.5_dp*m - 0.5_dp*m**3
+         f2 = 1.5_dp*f1 - 0.5_dp*f1**3
+         ds = -0.5_dp*(1.5_dp - 1.5_dp*f2**2)*(1.5_dp - 1.5_dp*f1**2)*(1.5_dp - 1.5_dp*m**2)
+      END FUNCTION becke_ds
+   END SUBROUTINE lrlosc_xc_atomic_points
 
 ! **************************************************************************************************
 !> \brief Pointer to a derivative array of the set, or NULL
@@ -733,8 +821,9 @@ CONTAINS
 !> \param xk ...
 !> \param do_grad ...
 !> \param ao (batch, nao, 4): value, d/dx, d/dy, d/dz
+!> \param hess optional (batch, nao, 6): xx, xy, xz, yy, yz, zz
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_bloch_ao(kp, orb, cells, xyz, xk, do_grad, ao)
+   SUBROUTINE lrlosc_bloch_ao(kp, orb, cells, xyz, xk, do_grad, ao, hess)
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_basis_type), INTENT(IN)                :: orb
       INTEGER, DIMENSION(:, :), INTENT(IN)               :: cells
@@ -742,21 +831,28 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(3), INTENT(IN)            :: xk
       LOGICAL, INTENT(IN)                                :: do_grad
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)  :: ao
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(OUT), &
+         OPTIONAL                                        :: hess
 
       COMPLEX(KIND=dp)                                   :: phase
       INTEGER                                            :: iat, icell, ico, ip, ipgf, iset, isgf, &
                                                             l, lx, ly, lz, ncoa, nset, sgf0
+      LOGICAL                                            :: do_hess
+      REAL(KIND=dp)                                      :: az
+      REAL(KIND=dp), DIMENSION(3)                        :: d1, d2, p0
       INTEGER, DIMENSION(:), POINTER                     :: lmax, lmin, npgf, nsgf_set
       INTEGER, DIMENSION(:, :), POINTER                  :: first_sgf
       REAL(KIND=dp)                                      :: ex, r2
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: prim
-      REAL(KIND=dp), DIMENSION(0:12, 3)                  :: pw
+      REAL(KIND=dp), DIMENSION(0:14, 3)                  :: pw
       REAL(KIND=dp), DIMENSION(3)                        :: d, rc
       REAL(KIND=dp), DIMENSION(:), POINTER               :: set_radius
       REAL(KIND=dp), DIMENSION(:, :), POINTER            :: sphi, zet
       TYPE(gto_basis_set_type), POINTER                  :: basis
 
       ao = z_zero
+      do_hess = PRESENT(hess)
+      IF (do_hess) hess = z_zero
       DO iat = 1, kp%natom
          basis => orb%kinds(orb%kind_of(iat))%gto_basis_set
          CALL get_gto_basis_set(basis, lmax=lmax, lmin=lmin, npgf=npgf, nset=nset, nsgf_set=nsgf_set, &
@@ -771,13 +867,13 @@ CONTAINS
                DO iset = 1, nset
                   IF (r2 > set_radius(iset)**2) CYCLE
                   ncoa = npgf(iset)*ncoset(lmax(iset))
-                  ALLOCATE (prim(ncoa, 4))
+                  ALLOCATE (prim(ncoa, MERGE(10, 4, do_hess)))
                   prim = 0.0_dp
                   ! powers of the displacement
                   DO l = 0, 1
                      pw(l, :) = d**l
                   END DO
-                  DO l = 2, lmax(iset) + 1
+                  DO l = 2, lmax(iset) + 2
                      pw(l, :) = pw(l - 1, :)*d
                   END DO
                   DO ipgf = 1, npgf(iset)
@@ -796,6 +892,22 @@ CONTAINS
                                  prim(ico, 4) = pw(lx, 1)*pw(ly, 2)* &
                                                 (dpow(lz, 3) - 2.0_dp*zet(ipgf, iset)*pw(lz + 1, 3))*ex
                               END IF
+                              IF (do_hess) THEN
+                                 ! per direction: value, first and second derivative factors of x^l exp(-a x^2)
+                                 az = zet(ipgf, iset)
+                                 p0 = [pw(lx, 1), pw(ly, 2), pw(lz, 3)]
+                                 d1 = [dpow(lx, 1) - 2.0_dp*az*pw(lx + 1, 1), dpow(ly, 2) - 2.0_dp*az*pw(ly + 1, 2), &
+                                       dpow(lz, 3) - 2.0_dp*az*pw(lz + 1, 3)]
+                                 d2 = [d2pow(lx, 1) - 2.0_dp*az*REAL(2*lx + 1, dp)*pw(lx, 1) + 4.0_dp*az*az*pw(lx + 2, 1), &
+                                       d2pow(ly, 2) - 2.0_dp*az*REAL(2*ly + 1, dp)*pw(ly, 2) + 4.0_dp*az*az*pw(ly + 2, 2), &
+                                       d2pow(lz, 3) - 2.0_dp*az*REAL(2*lz + 1, dp)*pw(lz, 3) + 4.0_dp*az*az*pw(lz + 2, 3)]
+                                 prim(ico, 5) = d2(1)*p0(2)*p0(3)*ex
+                                 prim(ico, 6) = d1(1)*d1(2)*p0(3)*ex
+                                 prim(ico, 7) = d1(1)*p0(2)*d1(3)*ex
+                                 prim(ico, 8) = p0(1)*d2(2)*p0(3)*ex
+                                 prim(ico, 9) = p0(1)*d1(2)*d1(3)*ex
+                                 prim(ico, 10) = p0(1)*p0(2)*d2(3)*ex
+                              END IF
                            END DO
                         END DO
                      END DO
@@ -808,6 +920,13 @@ CONTAINS
                            ao(ip, orb%first(iat) + sgf0 + isgf - 2, l) + &
                            phase*SUM(sphi(1:ncoa, sgf0 + isgf - 1)*prim(:, l))
                      END DO
+                     IF (do_hess) THEN
+                        DO l = 1, 6
+                           hess(ip, orb%first(iat) + sgf0 + isgf - 2, l) = &
+                              hess(ip, orb%first(iat) + sgf0 + isgf - 2, l) + &
+                              phase*SUM(sphi(1:ncoa, sgf0 + isgf - 1)*prim(:, 4 + l))
+                        END DO
+                     END IF
                   END DO
                   DEALLOCATE (prim)
                END DO
@@ -825,6 +944,16 @@ CONTAINS
             res = REAL(n, dp)*pw(n - 1, ix)
          END IF
       END FUNCTION dpow
+      PURE FUNCTION d2pow(n, ix) RESULT(res)
+         INTEGER, INTENT(IN)                             :: n, ix
+         REAL(KIND=dp)                                   :: res
+
+         IF (n < 2) THEN
+            res = 0.0_dp
+         ELSE
+            res = REAL(n*(n - 1), dp)*pw(n - 2, ix)
+         END IF
+      END FUNCTION d2pow
    END SUBROUTINE lrlosc_bloch_ao
 
 END MODULE lrlosc_xc

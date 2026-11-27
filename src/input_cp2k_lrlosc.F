@@ -390,7 +390,7 @@ CONTAINS
       CALL keyword_create(keyword, __LOCATION__, name="DEBUG_KAPPA_PART", &
                           description="Debug (with DEBUG_KAPPA_GRADIENT): 0 the full K; 1 only the 2c part "// &
                           "K = Re sum_q <A_q, M_q> + <B_q, V_q>; 2 only the 3c part K = Re sum_q <A_q, Pi_q> + "// &
-                          "<B_q, R_D,q> for fixed A, B.", &
+                          "<B_q, R_D,q> for fixed A, B; 3 only the XC curvature part of K.", &
                           usage="DEBUG_KAPPA_PART 1", default_i_val=0)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)

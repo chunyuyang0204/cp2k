@@ -389,6 +389,7 @@ list(
   lrlosc_linalg.F
   lrlosc_localization.F
   lrlosc_loc_grad.F
+  lrlosc_parent_response.F
   lrlosc_methods.F
   lrlosc_types.F
   lrlosc_scf.F

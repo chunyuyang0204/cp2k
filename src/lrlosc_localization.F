@@ -355,14 +355,17 @@ CONTAINS
 !> \param wbar (niao, nmo, nk), accumulated
 !> \param bbar (nmo, n, nk), accumulated
 !> \param unit_nr ...
+!> \param eps_bar optional (nmo, nk), accumulated: adjoint of the parent energies through h1, h2
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_loc_block_response(kp, ctrl, w, bb, iao_atom, u, ubar, wbar, bbar, unit_nr)
+   SUBROUTINE lrlosc_loc_block_response(kp, ctrl, w, bb, iao_atom, u, ubar, wbar, bbar, unit_nr, eps_bar)
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_control_type), INTENT(IN)              :: ctrl
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: w, bb, u, ubar
       INTEGER, DIMENSION(:), INTENT(IN)                  :: iao_atom
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(INOUT) :: wbar, bbar
       INTEGER, INTENT(IN)                                :: unit_nr
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT), &
+         OPTIONAL                                        :: eps_bar
 
       INTEGER, PARAMETER                                 :: max_cg = 2000
       REAL(KIND=dp), PARAMETER                           :: tstep = 1.0E-4_dp
@@ -444,6 +447,13 @@ CONTAINS
             END DO
             CALL zmm('N', 'N', hb, h2_p(:, :, ik) + CONJG(TRANSPOSE(h2_p(:, :, ik))), bbar(:, :, ik), &
                      beta=z_one)
+            ! h1 = B^H e B, h2 = B^H e^2 B: ebar_m += Re sum_j (B hbar)_mj conj(B_mj) (times 2 e_m for h2)
+            IF (PRESENT(eps_bar)) THEN
+               CALL zmm('N', 'N', bb(:, :, ik), h1_p(:, :, ik), hb)
+               eps_bar(:, ik) = eps_bar(:, ik) + REAL(SUM(hb*CONJG(bb(:, :, ik)), DIM=2), dp)
+               CALL zmm('N', 'N', bb(:, :, ik), h2_p(:, :, ik), hb)
+               eps_bar(:, ik) = eps_bar(:, ik) + 2.0_dp*kp%eps(:, ik)*REAL(SUM(hb*CONJG(bb(:, :, ik)), DIM=2), dp)
+            END IF
          END DO
          DEALLOCATE (abar_p, abar_m, h1_p, h1_m, h2_p, h2_m, hb)
       END IF

@@ -70,8 +70,10 @@ CONTAINS
 !> \param clo_bar (nao, nmo, nk), columns in the order of lo%c_lo; gauge invariant L assumed
 !> \param grad (3, natom), accumulated
 !> \param unit_nr ...
+!> \param cpar_bar optional (nao, nmo, nk), accumulated: adjoint w.r.t. the parent MOs lo%loc_c
+!> \param eps_bar optional (nmo, nk), accumulated: adjoint w.r.t. the parent energies lo%loc_eps
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_loc_gradient(qs_env, kp, ctrl, lo, orb, clo_bar, grad, unit_nr)
+   SUBROUTINE lrlosc_loc_gradient(qs_env, kp, ctrl, lo, orb, clo_bar, grad, unit_nr, cpar_bar, eps_bar)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_control_type), INTENT(IN)              :: ctrl
@@ -80,6 +82,10 @@ CONTAINS
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: clo_bar
       REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT)      :: grad
       INTEGER, INTENT(IN)                                :: unit_nr
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(INOUT), &
+         OPTIONAL                                        :: cpar_bar
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT), &
+         OPTIONAL                                        :: eps_bar
 
       CHARACTER(len=*), PARAMETER :: routineN = 'lrlosc_loc_gradient'
 
@@ -97,6 +103,10 @@ CONTAINS
       TYPE(coulomb_operator_type)                        :: op
       TYPE(lrlosc_basis_type)                            :: minb
       TYPE(lrlosc_kp_type)                               :: kpl
+      LOGICAL                                            :: do_par
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: cbv, fs
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: cb
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: eb
 
       CALL timeset(routineN, handle)
       IF (.NOT. ALLOCATED(lo%loc_full)) CPABORT("lrLOSC2 localization gradient: no self-localized LOs")
@@ -138,6 +148,19 @@ CONTAINS
          END DO
       END DO
       DEALLOCATE (tmp)
+      do_par = PRESENT(cpar_bar) .OR. PRESENT(eps_bar)
+      ALLOCATE (cb(nao, nmo, nk), eb(nmo, nk), cbv(nao, nvir), fs(nmo, nmo))
+      cb = z_zero
+      eb = 0.0_dp
+      ! C_lo = C full(:, order): Cbar += clo_bar full_sorted^H
+      IF (do_par) THEN
+         DO ik = 1, nk
+            DO j = 1, nmo
+               fs(:, j) = full(:, lo%order(j), ik)
+            END DO
+            CALL zmm('N', 'C', clo_bar(:, :, ik), fs, cb(:, :, ik))
+         END DO
+      END IF
 
       ! active blocks: full = B U; explicit Bbar and Ubar, then the stationarity response
       ALLOCATE (wbar(niao, nmo, nk), bbar(nmo, nact, nk))
@@ -154,7 +177,7 @@ CONTAINS
             CALL zmm('N', 'C', fullbar(:, c0:c1, ik), u(:, :, ik), bbar(:, c0:c1, ik), beta=z_one)
          END DO
          CALL lrlosc_loc_block_response(kpl, ctrl, w, b(:, c0:c1, :), iao_atom, u, ubar, wbar, &
-                                        bbar(:, c0:c1, :), unit_nr)
+                                        bbar(:, c0:c1, :), unit_nr, eb)
          DEALLOCATE (u, ubar)
       END DO
 
@@ -176,11 +199,14 @@ CONTAINS
          IF (nfroz > 0) THEN
             y(:, :) = fr(nocc + 1:nmo, 1:nfroz, ik)
             fbar(:, :) = fullbar(nocc + 1:nmo, nact + 1:nmo, ik)
+            cbv = z_zero
             IF (ctrl%complement_phase == lrlosc_gauge_ao_pivot) THEN
-               CALL complement_adjoint(y, kpl%eps(nocc + 1:nmo, ik), pproj, fbar, pibar, kpl%c(:, nocc + 1:nmo, ik))
+               CALL complement_adjoint(y, kpl%eps(nocc + 1:nmo, ik), pproj, fbar, pibar, kpl%c(:, nocc + 1:nmo, ik), &
+                                       eb(nocc + 1:nmo, ik), cbv)
             ELSE
-               CALL complement_adjoint(y, kpl%eps(nocc + 1:nmo, ik), pproj, fbar, pibar)
+               CALL complement_adjoint(y, kpl%eps(nocc + 1:nmo, ik), pproj, fbar, pibar, ebar=eb(nocc + 1:nmo, ik))
             END IF
+            cb(:, nocc + 1:nmo, ik) = cb(:, nocc + 1:nmo, ik) + cbv
          END IF
          ! M = C_vir^H S IAO (nvir, niao): dPi = (1 - Pi) dM M^+ + h.c.,
          ! Mbar = (1 - Pi)(Pibar + Pibar^H) (M^+)^H, (M^+)^H = B_v (B_v^H M M^H B_v)^-1 B_v^H M
@@ -198,9 +224,10 @@ CONTAINS
             wbar(:, nocc + 1:nmo, ik) = wbar(:, nocc + 1:nmo, ik) + CONJG(TRANSPOSE(mbar))
          END IF
          ! W = IAO^H S C: IAObar = S C Wbar^H, Sbar += IAO Wbar C^H
-         CALL w_adjoint(kp%s(:, :, ik), kpl%c(:, :, ik), iao(:, :, ik), wbar(:, :, ik), abar, s_bar(:, :, ik))
+         CALL w_adjoint(kp%s(:, :, ik), kpl%c(:, :, ik), iao(:, :, ik), wbar(:, :, ik), abar, s_bar(:, :, ik), &
+                        cb(:, :, ik))
          CALL iao_adjoint(kpl%c(:, 1:nocc, ik), kp%s(:, :, ik), smin(:, :, ik), som(:, :, ik), abar, &
-                          s_bar(:, :, ik), smin_bar(:, :, ik), som_bar(:, :, ik))
+                          s_bar(:, :, ik), smin_bar(:, :, ik), som_bar(:, :, ik), cb(:, 1:nocc, ik))
       END DO
       DEALLOCATE (bv, bvbar, pibar, pproj, mm, pinv, mbar, tmp, tmp2, y, fbar, abar)
 
@@ -208,6 +235,9 @@ CONTAINS
       CALL lrlosc_lattice_2c_force(qs_env, kp, minb, minb, lrlosc_op_overlap, op, 0.0_dp, kp%xkp, smin_bar, grad)
       CALL lrlosc_lattice_2c_force(qs_env, kp, orb, minb, lrlosc_op_overlap, op, 0.0_dp, kp%xkp, som_bar, grad)
 
+      IF (PRESENT(cpar_bar)) cpar_bar(:, :, :) = cpar_bar + cb
+      IF (PRESENT(eps_bar)) eps_bar(:, :) = eps_bar + eb
+      DEALLOCATE (cb, eb, cbv, fs)
       DEALLOCATE (smin, som, iao, iao_atom, w, b, fr, full, fullbar, wbar, bbar, s_bar, smin_bar, som_bar)
       CALL lrlosc_basis_release(minb)
       CALL lrlosc_kp_release(kpl)
@@ -215,18 +245,19 @@ CONTAINS
    END SUBROUTINE lrlosc_loc_gradient
 
 ! **************************************************************************************************
-!> \brief Adjoint of W = A^H S C: Abar = S C Wbar^H, Sbar += A Wbar C^H
+!> \brief Adjoint of W = A^H S C: Abar = S C Wbar^H, Sbar += A Wbar C^H, Cbar += S A Wbar
 !> \param s ...
 !> \param c ...
 !> \param a ...
 !> \param wbar ...
 !> \param abar ...
 !> \param sbar accumulated
+!> \param cbar accumulated
 ! **************************************************************************************************
-   SUBROUTINE w_adjoint(s, c, a, wbar, abar, sbar)
+   SUBROUTINE w_adjoint(s, c, a, wbar, abar, sbar, cbar)
       COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(IN)      :: s, c, a, wbar
       COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(OUT)     :: abar
-      COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(INOUT)   :: sbar
+      COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(INOUT)   :: sbar, cbar
 
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: sc, aw
 
@@ -235,6 +266,8 @@ CONTAINS
       CALL zmm('N', 'C', sc, wbar, abar)
       CALL zmm('N', 'N', a, wbar, aw)
       CALL zmm('N', 'C', aw, c, sbar, beta=z_one)
+      ! Cbar += S A Wbar
+      CALL zmm('N', 'N', s, aw, cbar, beta=z_one)
       DEALLOCATE (sc, aw)
    END SUBROUTINE w_adjoint
 
@@ -251,14 +284,20 @@ CONTAINS
 !> \param ybar (nvir, nf), overwritten
 !> \param pibar accumulated
 !> \param cvir AO coefficients of the virtual MOs (nao, nvir): phase fixed on the largest AO coefficient
+!> \param ebar optional (nvir), accumulated: adjoint of e (dM = Q de Q rotates the complement)
+!> \param cvir_bar optional (nao, nvir), accumulated: AO-pivot phase adjoint w.r.t. cvir
 ! **************************************************************************************************
-   SUBROUTINE complement_adjoint(y, e, pproj, ybar, pibar, cvir)
+   SUBROUTINE complement_adjoint(y, e, pproj, ybar, pibar, cvir, ebar, cvir_bar)
       COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(IN)      :: y
       REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: e
       COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(IN)      :: pproj
       COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(INOUT)   :: ybar, pibar
       COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(IN), &
          OPTIONAL                                        :: cvir
+      REAL(KIND=dp), DIMENSION(:), INTENT(INOUT), &
+         OPTIONAL                                        :: ebar
+      COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(INOUT), &
+         OPTIONAL                                        :: cvir_bar
 
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: phi
 
@@ -284,6 +323,8 @@ CONTAINS
             imax = MAXLOC(ABS(phi), 1)
             omega = AIMAG(DOT_PRODUCT(ybar(:, j), y(:, j)))/REAL(phi(imax), dp)
             ybar(:, j) = ybar(:, j) + CMPLX(0.0_dp, omega, KIND=dp)*CONJG(cvir(imax, :))
+            ! the pivot also moves with cvir: cvir_bar(imax, :) += i omega conj(y)
+            IF (PRESENT(cvir_bar)) cvir_bar(imax, :) = cvir_bar(imax, :) + CMPLX(0.0_dp, omega, KIND=dp)*CONJG(y(:, j))
          ELSE
             imax = MAXLOC(ABS(y(:, j)), 1)
             omega = AIMAG(DOT_PRODUCT(ybar(:, j), y(:, j)))/REAL(y(imax, j), dp)
@@ -305,6 +346,15 @@ CONTAINS
             END IF
          END DO
       END DO
+      ! the energies rotate the complement: c_lj += y_l^H de y_j/(lambda_j - lambda_l)
+      IF (PRESENT(ebar)) THEN
+         DO j = 1, nf
+            DO l = 1, nf
+               IF (l == j) CYCLE
+               ebar(:) = ebar(:) + REAL(CONJG(f(l, j))*CONJG(y(:, l))*y(:, j), dp)
+            END DO
+         END DO
+      END IF
       CALL zmm('N', 'N', pproj, ey, pe)
       ! Pibar -= Y K PE^H + PE K Y^H + Pi Ybar Y^H
       CALL zmm('N', 'N', y, f, t1)
@@ -384,10 +434,11 @@ CONTAINS
 !> \param sbar accumulated
 !> \param sminbar accumulated
 !> \param sombar accumulated
+!> \param coccbar accumulated: adjoint w.r.t. C_occ (P1 = C C^H, Som^H C)
 ! **************************************************************************************************
-   SUBROUTINE iao_adjoint(cocc, s, smin, som, abar, sbar, sminbar, sombar)
+   SUBROUTINE iao_adjoint(cocc, s, smin, som, abar, sbar, sminbar, sombar, coccbar)
       COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(IN)      :: cocc, s, smin, som, abar
-      COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(INOUT)   :: sbar, sminbar, sombar
+      COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(INOUT)   :: sbar, sminbar, sombar, coccbar
 
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :) :: a, a_bar, c0, c0_bar, ccs1, ccs1_bar, ccs2, &
                                                         ccs2_bar, ct, ct_bar, p12, p12_bar, p1, p2, &
@@ -437,8 +488,10 @@ CONTAINS
       CALL zmm('C', 'N', ccs1, t3_bar, p12_bar, beta=z_one)
       CALL zmm('N', 'C', t2_bar, p12, ccs2_bar)
       CALL zmm('C', 'N', ccs2, t2_bar, p12_bar, beta=z_one)
-      ! ccs1 = P1 S (P1 frozen), ccs2 = P2 S
+      ! ccs1 = P1 S, ccs2 = P2 S; P1 = C C^H: P1bar = ccs1bar S^H, Cbar += (P1bar + P1bar^H) C
       CALL zmm('N', 'N', p1, ccs1_bar, sbar, beta=z_one)
+      CALL zmm('N', 'C', ccs1_bar, s, p2_bar)
+      CALL zmm('N', 'N', p2_bar + CONJG(TRANSPOSE(p2_bar)), cocc, coccbar, beta=z_one)
       CALL zmm('N', 'N', p2, ccs2_bar, sbar, beta=z_one)
       CALL zmm('N', 'C', ccs2_bar, s, p2_bar)
       ! P2 = ct ct^H
@@ -455,6 +508,8 @@ CONTAINS
       z0_bar = z_zero
       CALL solve_adjoint(smin, t1, t1_bar, z0_bar, sminbar)
       CALL zmm('N', 'C', cocc, z0_bar, sombar, beta=z_one)
+      ! z0 = Som^H C: Cbar += Som z0bar
+      CALL zmm('N', 'N', som, z0_bar, coccbar, beta=z_one)
       ! p12 = S^-1 Som
       CALL solve_adjoint(s, p12, p12_bar, sombar, sbar)
       DEALLOCATE (a, a_bar, c0, c0_bar, ccs1, ccs1_bar, ccs2, ccs2_bar, ct, ct_bar, p12, p12_bar, p1, p2, &

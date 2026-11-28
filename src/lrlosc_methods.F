@@ -42,11 +42,14 @@ MODULE lrlosc_methods
                                               lrlosc_store_build
    USE lrlosc_forces,                   ONLY: lrlosc_relaxed_state
    USE lrlosc_kappa_grad,               ONLY: lrlosc_debug_kappa_gradient,&
+                                              lrlosc_debug_parent_direction,&
                                               lrlosc_response_forces
    USE lrlosc_loc_grad,                 ONLY: lrlosc_debug_loc_gradient
+   USE lrlosc_parent_response,          ONLY: lrlosc_parent_forces
    USE lrlosc_kp_data,                  ONLY: lrlosc_collect_kp_data,&
                                               lrlosc_mesh_index
-   USE lrlosc_linalg,                   ONLY: herm_eig,&
+   USE lrlosc_linalg,                   ONLY: expm_antiherm,&
+                                              herm_eig,&
                                               herm_power,&
                                               z_zero,&
                                               zmm
@@ -107,6 +110,10 @@ CONTAINS
       INTEGER                                            :: handle, i, iat, ik, iunit, n, nocc, unit_nr
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: iao_atom
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: hk_frozen, umo, vk
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: cdir, xdir, xexp
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: cpar_resp
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: epar_resp
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: ddir
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :) :: pk
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: hfull, tmpv
       LOGICAL                                            :: have_store, macro_ok, mo_stale, need_resp
@@ -189,11 +196,13 @@ CONTAINS
             "lrLOSC2: the stress tensor of the lrLOSC2 correction is not implemented")
          need_resp = .NOT. ctrl%force_neglect_response .AND. LEN_TRIM(ctrl%lo_file_read) == 0 .AND. &
                      LEN_TRIM(ctrl%kappa_file_read) == 0
-         IF (need_resp .AND. .NOT. ctrl%frozen_relocalize) &
-            CALL cp_abort(__LOCATION__, "lrLOSC2: the parent-state response of self-localized LOs and of "// &
-                          "the curvature is not implemented yet. Use LO_FILE_READ and KAPPA_FILE_READ "// &
-                          "(exact forces of that energy), FROZEN_STATE_READ with FROZEN_STATE_RELOCALIZE "// &
-                          "(frozen parent MOs) or FORCE_NEGLECT_RESPONSE (diagnostic only)")
+         IF (need_resp .AND. .NOT. ctrl%frozen_relocalize) THEN
+            IF (ctrl%mo_gauge /= lrlosc_gauge_ao_pivot .AND. ctrl%complement_phase /= lrlosc_gauge_ao_pivot) &
+               CALL cp_abort(__LOCATION__, "lrLOSC2 forces of self-localized LOs need an MO-gauge invariant "// &
+                             "energy at k points: MO_GAUGE AO_PIVOT (or COMPLEMENT_PHASE AO_PIVOT)")
+            IF (kp%nmo /= kp%nao) CALL cp_abort(__LOCATION__, &
+               "lrLOSC2 forces of self-localized LOs need all MOs (ADDED_MOS -1, nmo = nao)")
+         END IF
          IF (.NOT. ctrl%force_neglect_response .AND. .NOT. need_resp .AND. &
              (LEN_TRIM(ctrl%lo_file_read) == 0 .OR. LEN_TRIM(ctrl%kappa_file_read) == 0)) &
             CALL cp_abort(__LOCATION__, "lrLOSC2 forces: use LO_FILE_READ together with KAPPA_FILE_READ")
@@ -253,6 +262,19 @@ CONTAINS
       ! 2. localized orbitals
       IF (LEN_TRIM(ctrl%frozen_state_read) > 0) THEN
          CALL read_frozen_state(ctrl%frozen_state_read, kp, lo, para_env)
+         IF (ctrl%debug_parent_direction .AND. ctrl%debug_parent_t /= 0.0_dp) THEN
+            ALLOCATE (xdir(kp%nmo, kp%nmo), xexp(kp%nmo, kp%nmo), ddir(kp%nmo), cdir(kp%nao, kp%nmo))
+            DO ik = 1, kp%nk
+               CALL lrlosc_debug_parent_direction(kp, ik, xdir, ddir)
+               CALL expm_antiherm(ctrl%debug_parent_t*xdir, xexp)
+               CALL zmm('N', 'N', kp%c(:, :, ik), xexp, cdir)
+               kp%c(:, :, ik) = cdir
+               kp%eps(:, ik) = kp%eps(:, ik) + ctrl%debug_parent_t*ddir
+            END DO
+            DEALLOCATE (xdir, xexp, ddir, cdir)
+            IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,T56,ES25.6)') "LRLOSC| debug: parent state moved by t", &
+               ctrl%debug_parent_t
+         END IF
          IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,A)') "LRLOSC| frozen MO/LO coefficients read from ", &
             TRIM(ctrl%frozen_state_read)
          ! the plane-wave XC kernel reads the Quickstep density: rebuild P(R) and rho from the frozen MOs
@@ -403,8 +425,19 @@ CONTAINS
                                    metric_term=.NOT. need_resp)
       ! curvature and LO responses (frozen parent MOs), then the stored data can go
       IF (need_resp) THEN
-         CALL lrlosc_response_forces(qs_env, kp, kpp, ctrl, lo, kappa, store, ri, orb, op, op_range, m_q, v_q, &
-                                     para_env, unit_nr)
+         IF (ctrl%frozen_relocalize) THEN
+            CALL lrlosc_response_forces(qs_env, kp, kpp, ctrl, lo, kappa, store, ri, orb, op, op_range, m_q, v_q, &
+                                        para_env, unit_nr)
+         ELSE
+            ! parent response: adjoints in the localization coordinates, then the Z-vector
+            ALLOCATE (cpar_resp(kp%nao, kp%nmo, kp%nk), epar_resp(kp%nmo, kp%nk))
+            CALL lrlosc_response_forces(qs_env, kp, kpp, ctrl, lo, kappa, store, ri, orb, op, op_range, m_q, v_q, &
+                                        para_env, unit_nr, cpar_out=cpar_resp, epar_out=epar_resp)
+            kpp%c(:, :, :) = lo%loc_c
+            kpp%eps(:, :) = lo%loc_eps
+            CALL lrlosc_parent_forces(qs_env, kpp, ctrl, cpar_resp, epar_resp, unit_nr)
+            DEALLOCATE (cpar_resp, epar_resp)
+         END IF
          DEALLOCATE (m_q, v_q)
          CALL lrlosc_store_release(store)
          have_store = .FALSE.
@@ -698,6 +731,10 @@ CONTAINS
       CALL section_vals_val_get(section, "DEBUG_MO_PHASE", l_val=ctrl%debug_mo_phase)
       CALL section_vals_val_get(section, "COMPLEMENT_PHASE", i_val=ctrl%complement_phase)
       CALL section_vals_val_get(section, "MO_GAUGE", i_val=ctrl%mo_gauge)
+      CALL section_vals_val_get(section, "DEBUG_PARENT_DIRECTION", l_val=ctrl%debug_parent_direction)
+      CALL section_vals_val_get(section, "DEBUG_PARENT_T", r_val=ctrl%debug_parent_t)
+      IF (ctrl%debug_parent_direction .AND. .NOT. ctrl%frozen_relocalize) &
+         CPABORT("lrLOSC2: DEBUG_PARENT_DIRECTION needs FROZEN_STATE_RELOCALIZE")
       IF (ctrl%frozen_relocalize .AND. LEN_TRIM(ctrl%frozen_state_read) == 0) &
          CPABORT("lrLOSC2: FROZEN_STATE_RELOCALIZE needs FROZEN_STATE_READ")
       IF (ctrl%debug_loc_gradient .AND. .NOT. ctrl%frozen_relocalize) &

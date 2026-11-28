@@ -433,6 +433,20 @@ CONTAINS
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
+      CALL keyword_create(keyword, __LOCATION__, name="DEBUG_PARENT_DIRECTION", &
+                          description="Debug (FROZEN_STATE_READ, FROZEN_STATE_RELOCALIZE, forces): move the frozen "// &
+                          "parent state to C exp(t X), eps + t d along a fixed direction and print dE/dt from the "// &
+                          "parent adjoints.", &
+                          usage="DEBUG_PARENT_DIRECTION T", default_l_val=.FALSE., lone_keyword_l_val=.TRUE.)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="DEBUG_PARENT_T", &
+                          description="Debug: the step t of DEBUG_PARENT_DIRECTION.", &
+                          usage="DEBUG_PARENT_T 1.0E-3", default_r_val=0.0_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
       CALL keyword_create(keyword, __LOCATION__, name="DEBUG_MO_PHASE", &
                           description="Debug: multiply the parent MOs by fixed phases exp(i (1.3 n + 2.1 k)) "// &
                           "to test the dependence of the results on the MO gauge.", &

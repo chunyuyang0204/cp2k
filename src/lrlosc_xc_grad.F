@@ -108,8 +108,10 @@ CONTAINS
 !> \param grad (3, natom), accumulated
 !> \param kval K evaluated on the same quadrature
 !> \param clo_bar optional (nao, nlo, nk), accumulated: adjoint of C_lo (LO fields lo = AO C_lo)
+!> \param cpar_bar optional (nao, nmo, nk), accumulated: adjoint of the occupied parent MOs of the kernel
+!>        density (ATOMIC grid; psi = AO C_occ)
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_xc_kappa_grad(qs_env, kp, orb, c_lo, ctrl, g_q, grad, kval, clo_bar)
+   SUBROUTINE lrlosc_xc_kappa_grad(qs_env, kp, orb, c_lo, ctrl, g_q, grad, kval, clo_bar, cpar_bar)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_basis_type), INTENT(IN)                :: orb
@@ -118,12 +120,12 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT)      :: grad
       REAL(KIND=dp), INTENT(OUT)                         :: kval
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(INOUT), &
-         OPTIONAL                                        :: clo_bar
+         OPTIONAL                                        :: clo_bar, cpar_bar
 
       CHARACTER(len=*), PARAMETER :: routineN = 'lrlosc_xc_kappa_grad'
 
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: fr, psi, psib, rb, rg, rq, xb
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: ao, cbl, cbt, g, hs, lo, lob
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: ao, cbl, cbt, cpl, cpt, g, hs, lo, lob
       INTEGER                                            :: handle, i, ib, ik, ikq, ip, iq, ist, ix, &
                                                             ismooth, iy, iz, natom, nao, nb, ncomp, &
                                                             nk, nlo, nocc, npt, o, ox, oy, p
@@ -299,6 +301,8 @@ CONTAINS
       IF (PRESENT(clo_bar)) clo_bar(:, :, :) = clo_bar + cbt
       DEALLOCATE (cbt)
       IF (pw) THEN
+         IF (PRESENT(cpar_bar)) CALL cp_abort(__LOCATION__, &
+            "lrLOSC2: the parent-MO adjoint of the plane-wave XC kernel is not implemented")
          CALL pw_kernel_force(qs_env, xc_section, tz, gga, gl)
          kval = SUM(wts*fval)
          CALL para_env%sum(kval)
@@ -309,12 +313,15 @@ CONTAINS
          RETURN
       END IF
       ! rho_a = (1/Nk) sum |psi|^2, d_x rho_a = (2/Nk) sum Re conj(psi) d_x psi
+      ALLOCATE (cpt(nao, MAX(nocc, 1), nk))
+      cpt = z_zero
 !$OMP PARALLEL DEFAULT(NONE) &
-!$OMP SHARED(npt, nk, nao, nocc, natom, ncomp, gga, kp, orb, cells, xyz, wts, tz, owner, gl) &
-!$OMP PRIVATE(ib, nb, ik, ix, ip, p, o, sx, ao, hs, psi, psib, xb, gt)
+!$OMP SHARED(npt, nk, nao, nocc, natom, ncomp, gga, kp, orb, cells, xyz, wts, tz, owner, gl, cpt) &
+!$OMP PRIVATE(ib, nb, ik, ix, ip, p, o, sx, ao, hs, psi, psib, xb, gt, cpl)
       ALLOCATE (ao(bs, nao, 4), hs(bs, nao, 6), psi(4*bs, MAX(nocc, 1)), psib(4*bs, MAX(nocc, 1)), &
-                xb(bs, nao), gt(3, natom))
+                xb(bs, nao), gt(3, natom), cpl(nao, MAX(nocc, 1), nk))
       gt = 0.0_dp
+      cpl = z_zero
 !$OMP DO SCHEDULE(DYNAMIC)
       DO ib = 1, npt, bs
          nb = MIN(bs, npt - ib + 1)
@@ -343,15 +350,21 @@ CONTAINS
                o = (ix - 1)*bs
                CALL zmm('N', 'C', psib(o + 1:o + nb, 1:nocc), kp%c(:, 1:nocc, ik), xb(1:nb, :))
                CALL explicit_accumulate(kp, ix, nb, ib, xb, ao, hs, owner, gt)
+               ! psi = ao C_occ: Cbar_occ += ao^H psib
+               CALL zmm('C', 'N', ao(1:nb, :, ix), psib(o + 1:o + nb, 1:nocc), cpl(:, :, ik), beta=z_one)
             END DO
          END DO
       END DO
 !$OMP END DO
 !$OMP CRITICAL(lrlosc_xc_grad_add2)
       gl = gl + gt
+      cpt = cpt + cpl
 !$OMP END CRITICAL(lrlosc_xc_grad_add2)
-      DEALLOCATE (ao, hs, psi, psib, xb, gt)
+      DEALLOCATE (ao, hs, psi, psib, xb, gt, cpl)
 !$OMP END PARALLEL
+      CALL para_env%sum(cpt)
+      IF (PRESENT(cpar_bar)) cpar_bar(:, 1:nocc, :) = cpar_bar(:, 1:nocc, :) + cpt
+      DEALLOCATE (cpt)
 
       ! (c) Becke weights, the points moving with their atoms
       CALL lrlosc_xc_atomic_points(kp, para_env, ctrl%xc_nrad, ctrl%xc_nang, MAXVAL(orb%radius), xyz2, wts2, &

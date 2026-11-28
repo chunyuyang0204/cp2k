@@ -116,6 +116,9 @@ MODULE lrlosc_types
       ! per-k phase of the frozen-complement LOs; gauge of the parent MOs (MO_GAUGE)
       INTEGER                                     :: complement_phase = lrlosc_gauge_mo_pivot
       INTEGER                                     :: mo_gauge = lrlosc_gauge_none
+      ! debug: parent state C exp(t X), eps + t d along a fixed direction (with FROZEN_STATE_READ)
+      LOGICAL                                     :: debug_parent_direction = .FALSE.
+      REAL(KIND=dp)                               :: debug_parent_t = 0.0_dp
    END TYPE lrlosc_control_type
 
    ! **************************************************************************************************

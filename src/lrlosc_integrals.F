@@ -1294,8 +1294,12 @@ CONTAINS
 !> \param c_lo (nao, nlo, nk)
 !> \param rd_bar (naux, nlo, nq), replicated
 !> \param clo_bar (nao, nlo, nk), accumulated (replicated on exit)
+!> \param c_mo optional parent MOs (nao, nmo, nk) of the T records
+!> \param tbar optional (ntr, naux, npair) adjoint of T_p(ia, P) = C_occ(k)^H B(k,k')(P) C_vir(k'), every pair
+!> \param cmo_bar optional (nao, nmo, nk), accumulated (replicated on exit)
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_lo_records_adjoint(kp, ri, orb, op, op_range, para_env, nlo, c_lo, rd_bar, clo_bar)
+   SUBROUTINE lrlosc_lo_records_adjoint(kp, ri, orb, op, op_range, para_env, nlo, c_lo, rd_bar, clo_bar, &
+                                        c_mo, tbar, cmo_bar)
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_basis_type), INTENT(IN)                :: ri, orb
       TYPE(coulomb_operator_type), INTENT(IN)            :: op
@@ -1306,8 +1310,18 @@ CONTAINS
          INTENT(IN)                                      :: c_lo
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: rd_bar
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(INOUT) :: clo_bar
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN), &
+         OPTIONAL                                        :: c_mo, tbar
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(INOUT), &
+         OPTIONAL                                        :: cmo_bar
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'lrlosc_lo_records_adjoint'
+
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: tb, w1, yo, yv
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: cm_loc, cm_sum
+      INTEGER                                            :: nmo, nocc, nvir, pa, pb
+      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: pairof
+      LOGICAL                                            :: do_t
 
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: phj, phk
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: wlo, ylo
@@ -1389,17 +1403,33 @@ CONTAINS
       ALLOCATE (zc(mumax, nao, pmax, nk, nk), cbuf(mumax, nao, pmax, nk), d1b(nlo, pmax, nk, nk), &
                 cb_sum(nao, nlo, nk))
       cb_sum = z_zero
+      do_t = PRESENT(c_mo) .AND. PRESENT(tbar) .AND. PRESENT(cmo_bar)
+      nmo = kp%nmo
+      nocc = kp%nocc
+      nvir = nmo - nocc
+      IF (nvir == 0 .OR. nocc == 0) do_t = .FALSE.
+      ALLOCATE (pairof(nk, nk), cm_sum(nao, nmo, nk))
+      cm_sum = z_zero
+      DO ik = 1, nk
+         DO iq = 1, nk
+            pairof(ik, kp%kpq(ik, iq)) = ik + (iq - 1)*nk
+         END DO
+      END DO
 !$OMP PARALLEL DEFAULT(NONE) &
 !$OMP SHARED(nmyg, mygrp, grp_first, uall, cells, kp, ri, orb, op, op_range, nk, nao, natom, ncell, c_lo, &
-!$OMP        nlo, rd_bar, zc, cbuf, d1b, mumax, cb_sum) &
+!$OMP        nlo, rd_bar, zc, cbuf, d1b, mumax, cb_sum, do_t, c_mo, tbar, cm_sum, pairof, nocc, nvir, nmo) &
 !$OMP PRIVATE(ig, iu, ic, iP, jmu, jcell, jp, knu, kcell, ik, jk, iq, ipair, it, kl, kr, l, m0, mu_n, &
-!$OMP         nu0, nu_n, P0, P_n, gj, gk, rP, rj, rk, phj, phk, block, ylo, wlo, cb_loc)
+!$OMP         nu0, nu_n, P0, P_n, gj, gk, rP, rj, rk, phj, phk, block, ylo, wlo, cb_loc, yv, yo, w1, tb, &
+!$OMP         cm_loc, pa, pb)
       BLOCK
          TYPE(coulomb_integral_context_type)             :: context
       CALL coulomb_integral_init(context, max_am_3c=MAX(ri%maxl, orb%maxl), derivative_order=0, &
                                  library=library_libint)
       ALLOCATE (phj(nk), phk(nk), ylo(mumax, nlo), wlo(mumax, nlo), cb_loc(nao, nlo, nk))
       cb_loc = z_zero
+      ALLOCATE (yv(mumax, MAX(nvir, 1)), yo(mumax, MAX(nocc, 1)), w1(mumax, MAX(nmo, 1)), &
+                tb(MAX(nocc, 1), MAX(nvir, 1)), cm_loc(nao, nmo, nk))
+      cm_loc = z_zero
       DO ig = 1, nmyg
          iu = grp_first(mygrp(ig))
          iP = uall(1, iu)
@@ -1484,19 +1514,48 @@ CONTAINS
             END DO
             CALL zgemm('C', 'N', nao, nlo, mu_n, z_one, zc(1, 1, jp, kr, kl), mumax, wlo, mumax, &
                        z_one, cb_loc(1, 1, kr), nao)
+            IF (do_t) THEN
+               ! pair A = (kl, kr): T_A += C_occ(kl)^H Z C_vir(kr)
+               pa = pairof(kl, kr)
+               tb(1:nocc, 1:nvir) = RESHAPE(tbar(1:nocc*nvir, P0 + jp - 1, pa), [nocc, nvir])
+               CALL zgemm('N', 'N', mu_n, nvir, nao, z_one, zc(1, 1, jp, kr, kl), mumax, &
+                          c_mo(1, nocc + 1, kr), nao, z_zero, yv, mumax)
+               CALL zgemm('N', 'C', mu_n, nocc, nvir, z_one, yv, mumax, tb, MAX(nocc, 1), z_one, &
+                          cm_loc(m0, 1, kl), nao)
+               CALL zgemm('N', 'N', mu_n, nvir, nocc, z_one, c_mo(m0, 1, kl), nao, tb, MAX(nocc, 1), z_zero, &
+                          w1, mumax)
+               CALL zgemm('C', 'N', nao, nvir, mu_n, z_one, zc(1, 1, jp, kr, kl), mumax, w1, mumax, z_one, &
+                          cm_loc(1, nocc + 1, kr), nao)
+               ! pair B = (kr, kl): T_B += [C_vir(kl)^H Z C_occ(kr)]^T*
+               pb = pairof(kr, kl)
+               tb(1:nocc, 1:nvir) = RESHAPE(tbar(1:nocc*nvir, P0 + jp - 1, pb), [nocc, nvir])
+               CALL zgemm('N', 'N', mu_n, nocc, nao, z_one, zc(1, 1, jp, kr, kl), mumax, &
+                          c_mo(1, 1, kr), nao, z_zero, yo, mumax)
+               CALL zgemm('N', 'N', mu_n, nvir, nocc, z_one, yo, mumax, tb, MAX(nocc, 1), z_one, &
+                          cm_loc(m0, nocc + 1, kl), nao)
+               CALL zgemm('N', 'C', mu_n, nocc, nvir, z_one, c_mo(m0, nocc + 1, kl), nao, tb, MAX(nocc, 1), &
+                          z_zero, w1, mumax)
+               CALL zgemm('C', 'N', nao, nocc, mu_n, z_one, zc(1, 1, jp, kr, kl), mumax, w1, mumax, z_one, &
+                          cm_loc(1, 1, kr), nao)
+            END IF
          END DO
 !$OMP END DO
       END DO
 !$OMP CRITICAL(lrlosc_lo_records_adjoint_add)
       cb_sum = cb_sum + cb_loc
+      cm_sum = cm_sum + cm_loc
 !$OMP END CRITICAL(lrlosc_lo_records_adjoint_add)
-      DEALLOCATE (phj, phk, ylo, wlo, cb_loc)
+      DEALLOCATE (phj, phk, ylo, wlo, cb_loc, yv, yo, w1, tb, cm_loc)
       CALL coulomb_integral_cleanup(context)
       END BLOCK
 !$OMP END PARALLEL
       CALL para_env%sum(cb_sum)
       clo_bar(:, :, :) = clo_bar + cb_sum
-      DEALLOCATE (zc, cbuf, d1b, cb_sum, uall, grp_first, grp_cost, order, mygrp, load, cells)
+      IF (do_t) THEN
+         CALL para_env%sum(cm_sum)
+         cmo_bar(:, :, :) = cmo_bar + cm_sum
+      END IF
+      DEALLOCATE (zc, cbuf, d1b, cb_sum, uall, grp_first, grp_cost, order, mygrp, load, cells, pairof, cm_sum)
       CALL timestop(handle)
    END SUBROUTINE lrlosc_lo_records_adjoint
 

@@ -53,7 +53,7 @@ MODULE lrlosc_curvature
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'lrlosc_curvature'
 
    PUBLIC :: lrlosc_rpa_coulomb, lrlosc_assemble_kappa, lrlosc_correction, lrlosc_madelung, &
-             lrlosc_lo_charges, lrlosc_lo_potential, lrlosc_band_correction
+             lrlosc_lo_charges, lrlosc_lo_potential, lrlosc_band_correction, lrlosc_nu_potential
 
 CONTAINS
 
@@ -670,6 +670,72 @@ CONTAINS
       END DO
       DEALLOCATE (lam_k, lam_r, pot_r, tmp)
    END SUBROUTINE lrlosc_lo_potential
+
+! **************************************************************************************************
+!> \brief SCF 2 forces: the band-energy functional L = sum_nk mu_nk <n|V(k)|n> of the first-order
+!>        corrections at fixed bands. With nu_k = lo2co diag(mu_k) lo2co^H and
+!>        nu'_R = 1/2 sum_k exp(-2 pi i k.R) nu_k,
+!>          L = sum_i kappa_0,ii Re nu'_0,ii - 2 sum_R,ij kappa_R,ij Re(conj(lam_R,ij) nu'_R,ij),
+!>        so dL/dkappa_R = gnu_R and the occupation (lam) route of L has the potential vnu of
+!>        pot_R = -kappa_R nu'_R (the convention of lrlosc_lo_potential).
+!> \param kp ...
+!> \param lo2co (nlo, nmo, nk)
+!> \param kappa_r (nlo, nlo, nk)
+!> \param mu (nmo, nk) band weights
+!> \param gnu (nlo, nlo, nk) dL/dkappa_R
+!> \param vnu (nlo, nlo, nk) Hermitian potential of the lam route of L
+! **************************************************************************************************
+   SUBROUTINE lrlosc_nu_potential(kp, lo2co, kappa_r, mu, gnu, vnu)
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: lo2co
+      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(IN)      :: kappa_r
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: mu
+      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)     :: gnu
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)  :: vnu
+
+      COMPLEX(KIND=dp)                                   :: phase
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: tmp
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: lam_k, lam_r, nu_k, nu_r
+      INTEGER                                            :: i, ik, ir, n, nk, nlo, nmo
+
+      nk = kp%nk
+      nlo = SIZE(lo2co, 1)
+      nmo = SIZE(lo2co, 2)
+      ALLOCATE (lam_k(nlo, nlo, nk), lam_r(nlo, nlo, nk), nu_k(nlo, nlo, nk), nu_r(nlo, nlo, nk), tmp(nlo, nmo))
+      DO ik = 1, nk
+         DO n = 1, nmo
+            tmp(:, n) = lo2co(:, n, ik)*0.5_dp*kp%occ(n, ik)
+         END DO
+         CALL zmm('N', 'C', tmp, lo2co(:, :, ik), lam_k(:, :, ik))
+         DO n = 1, nmo
+            tmp(:, n) = lo2co(:, n, ik)*mu(n, ik)
+         END DO
+         CALL zmm('N', 'C', tmp, lo2co(:, :, ik), nu_k(:, :, ik))
+      END DO
+      lam_r = z_zero
+      nu_r = z_zero
+      DO ir = 1, nk
+         DO ik = 1, nk
+            phase = EXP(CMPLX(0.0_dp, -twopi*DOT_PRODUCT(kp%xkp(:, ik), REAL(kp%rvec(:, ir), dp)), KIND=dp))
+            lam_r(:, :, ir) = lam_r(:, :, ir) + phase*lam_k(:, :, ik)/REAL(nk, dp)
+            nu_r(:, :, ir) = nu_r(:, :, ir) + 0.5_dp*phase*nu_k(:, :, ik)
+         END DO
+      END DO
+      gnu(:, :, :) = -2.0_dp*REAL(CONJG(lam_r)*nu_r, dp)
+      DO i = 1, nlo
+         gnu(i, i, kp%home_r) = gnu(i, i, kp%home_r) + REAL(nu_r(i, i, kp%home_r), dp)
+      END DO
+      nu_r(:, :, :) = -kappa_r*nu_r
+      DO ik = 1, nk
+         vnu(:, :, ik) = z_zero
+         DO ir = 1, nk
+            phase = EXP(CMPLX(0.0_dp, twopi*DOT_PRODUCT(kp%xkp(:, ik), REAL(kp%rvec(:, ir), dp)), KIND=dp))
+            vnu(:, :, ik) = vnu(:, :, ik) + phase*nu_r(:, :, ir)
+         END DO
+         vnu(:, :, ik) = 0.5_dp*(vnu(:, :, ik) + CONJG(TRANSPOSE(vnu(:, :, ik))))
+      END DO
+      DEALLOCATE (lam_k, lam_r, nu_k, nu_r, tmp)
+   END SUBROUTINE lrlosc_nu_potential
 
 ! **************************************************************************************************
 !> \brief First-order band corrections <n|V(k)|n>. Within every group of bands degenerate in

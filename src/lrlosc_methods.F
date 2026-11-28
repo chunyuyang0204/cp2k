@@ -44,7 +44,8 @@ MODULE lrlosc_methods
                                               lrlosc_relaxed_state
    USE lrlosc_kappa_grad,               ONLY: lrlosc_debug_kappa_gradient,&
                                               lrlosc_debug_parent_direction,&
-                                              lrlosc_response_forces
+                                              lrlosc_response_forces,&
+                                              lrlosc_scf2_multiplier
    USE lrlosc_loc_grad,                 ONLY: lrlosc_debug_loc_gradient
    USE lrlosc_parent_response,          ONLY: lrlosc_parent_forces
    USE lrlosc_kp_data,                  ONLY: lrlosc_collect_kp_data,&
@@ -113,7 +114,7 @@ CONTAINS
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: hk_frozen, umo, vk
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: cdir, xdir, xexp
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: cpar_resp
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: epar_resp
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: epar_resp, mu_ev
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: ddir
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :) :: pk
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: hfull, tmpv
@@ -192,8 +193,19 @@ CONTAINS
          IF (ctrl%scf_mode == 3) CALL cp_abort(__LOCATION__, &
             "lrLOSC2: SCF 3 has the total energy of SCF 0 (one ev step only changes the band energies); "// &
             "use SCF 0 for its forces")
-         IF (ctrl%scf_mode /= 0 .AND. ctrl%scf_mode /= 1) CALL cp_abort(__LOCATION__, &
-            "lrLOSC2: nuclear forces are implemented for SCF 0 and SCF 1")
+         IF (ctrl%scf_mode > 2) CALL cp_abort(__LOCATION__, &
+            "lrLOSC2: nuclear forces are implemented for SCF 0, 1 and 2")
+         IF (ctrl%scf_mode == 2) THEN
+            ! the band corrections of degenerate groups are eigenvalues of V (their rotation is not differentiated)
+            DO ik = 1, kp%nk
+               DO n = 1, kp%nmo - 1
+                  IF (ABS(kp%eps(n + 1, ik) - kp%eps(n, ik)) <= 1.0E-6_dp) CALL cp_abort(__LOCATION__, &
+                     "lrLOSC2: SCF 2 forces with degenerate parent bands are not implemented")
+               END DO
+            END DO
+            IF (ctrl%frozen_relocalize) CALL cp_abort(__LOCATION__, &
+               "lrLOSC2: SCF 2 forces are not implemented with FROZEN_STATE_RELOCALIZE")
+         END IF
          NULLIFY (virial)
          CALL get_qs_env(qs_env, virial=virial)
          IF (virial%pv_availability) CALL cp_abort(__LOCATION__, &
@@ -207,8 +219,8 @@ CONTAINS
             IF (kp%nmo /= kp%nao) CALL cp_abort(__LOCATION__, &
                "lrLOSC2 forces of self-localized LOs need all MOs (ADDED_MOS -1, nmo = nao)")
          END IF
-         IF (ctrl%scf_mode == 0 .AND. .NOT. need_resp) CALL cp_abort(__LOCATION__, &
-            "lrLOSC2 SCF 0 forces need self-localized LOs and the computed curvature (the parent response)")
+         IF ((ctrl%scf_mode == 0 .OR. ctrl%scf_mode == 2) .AND. .NOT. need_resp) CALL cp_abort(__LOCATION__, &
+            "lrLOSC2 SCF 0/2 forces need self-localized LOs and the computed curvature (the parent response)")
          IF (.NOT. ctrl%force_neglect_response .AND. .NOT. need_resp .AND. &
              (LEN_TRIM(ctrl%lo_file_read) == 0 .OR. LEN_TRIM(ctrl%kappa_file_read) == 0)) &
             CALL cp_abort(__LOCATION__, "lrLOSC2 forces: use LO_FILE_READ together with KAPPA_FILE_READ")
@@ -307,6 +319,16 @@ CONTAINS
          CALL lrlosc_iao_coefficients(kp, smin, som, iao)
          IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,T60,I7)') "LRLOSC| number of IAOs", minb%nbf
          CALL lrlosc_localize(kp, ctrl, iao, iao_atom, lo, unit_nr)
+         IF (ctrl%frozen_relocalize) THEN
+            ! frozen MOs are not S-orthonormal away from their own geometry: use lo2co = C_lo^H S C
+            ! (the form the gradients differentiate) instead of full^H
+            ALLOCATE (tmpv(kp%nao, kp%nmo))
+            DO ik = 1, kp%nk
+               CALL zmm('N', 'N', kp%s(:, :, ik), kp%c(:, :, ik), tmpv)
+               CALL zmm('C', 'N', lo%c_lo(:, :, ik), tmpv, lo%lo2co(:, :, ik))
+            END DO
+            DEALLOCATE (tmpv)
+         END IF
          DEALLOCATE (smin, som, iao, iao_atom)
          CALL lrlosc_basis_release(minb)
          IF (ctrl%debug_loc_gradient) CALL lrlosc_debug_loc_gradient(qs_env, kp, ctrl, lo, orb, unit_nr)
@@ -376,6 +398,15 @@ CONTAINS
          CALL ev_loop(MERGE(1, ctrl%scf_max_iter, ctrl%scf_mode == 3), .TRUE.)
          deps(:, :) = eps_resp - eps_par
          e_final = e_parent + energy
+         ! the Quickstep total energy is the lrLOSC2 energy; SCF 2 forces: the metric term of E_L and the
+         ! multiplier of the response energies
+         CALL lrlosc_post_scf_forces(qs_env, kp, lo, kappa%kappa_r, energy, unit_nr, calc_forces)
+         IF (need_resp .AND. ctrl%scf_mode == 2) THEN
+            kpp = kp
+            ALLOCATE (mu_ev(kp%nmo, kp%nk))
+            CALL lrlosc_scf2_multiplier(qs_env, kp, ctrl, lo, kappa, store, ri, orb, op, op_range, m_q, v_q, &
+                                        para_env, unit_nr, mu_ev)
+         END IF
       CASE (4, 5)
          ! micro SCF-lrLOSC: ev curvature at the current density, then the density at frozen curvature
          eps_dfa(:, :) = eps_par
@@ -437,8 +468,14 @@ CONTAINS
          ELSE
             ! parent response: adjoints in the localization coordinates, then the Z-vector
             ALLOCATE (cpar_resp(kp%nao, kp%nmo, kp%nk), epar_resp(kp%nmo, kp%nk))
-            CALL lrlosc_response_forces(qs_env, kp, kpp, ctrl, lo, kappa, store, ri, orb, op, op_range, m_q, v_q, &
-                                        para_env, unit_nr, cpar_out=cpar_resp, epar_out=epar_resp)
+            IF (ALLOCATED(mu_ev)) THEN
+               CALL lrlosc_response_forces(qs_env, kp, kpp, ctrl, lo, kappa, store, ri, orb, op, op_range, m_q, &
+                                           v_q, para_env, unit_nr, cpar_out=cpar_resp, epar_out=epar_resp, mu=mu_ev)
+               DEALLOCATE (mu_ev)
+            ELSE
+               CALL lrlosc_response_forces(qs_env, kp, kpp, ctrl, lo, kappa, store, ri, orb, op, op_range, m_q, &
+                                           v_q, para_env, unit_nr, cpar_out=cpar_resp, epar_out=epar_resp)
+            END IF
             kpp%c(:, :, :) = lo%loc_c
             kpp%eps(:, :) = lo%loc_eps
             CALL lrlosc_parent_forces(qs_env, kpp, ctrl, cpar_resp, epar_resp, unit_nr)

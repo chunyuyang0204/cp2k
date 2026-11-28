@@ -106,7 +106,7 @@ MODULE lrlosc_parent_response
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: xkp
    END TYPE resp_env_type
 
-   PUBLIC :: lrlosc_parent_forces
+   PUBLIC :: lrlosc_parent_forces, lrlosc_parent_rho_create, lrlosc_parent_rho_release
 
 CONTAINS
 
@@ -339,15 +339,8 @@ CONTAINS
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kpar
 
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: cw
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: pk
-      INTEGER                                            :: i, ic, ik, ikl, img
+      INTEGER                                            :: i
       REAL(KIND=dp)                                      :: exc
-      TYPE(cp_blacs_env_type), POINTER                   :: blacs_env
-      TYPE(cp_fm_struct_type), POINTER                   :: fm_struct
-      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: matrix_ks_kp, rho_ao_kp
-      TYPE(kpoint_env_type), POINTER                     :: kpe
-      TYPE(mp_para_env_type), POINTER                    :: para_env
       TYPE(pw_c1d_gs_type), DIMENSION(:), POINTER        :: rho_g
       TYPE(pw_env_type), POINTER                         :: pw_env
       TYPE(pw_pool_type), POINTER                        :: pw_pool
@@ -355,58 +348,16 @@ CONTAINS
       TYPE(qs_ks_env_type), POINTER                      :: ks_env
       TYPE(section_vals_type), POINTER                   :: input
 
-      NULLIFY (blacs_env, fm_struct, matrix_ks_kp, rho_ao_kp, para_env, rho_g, pw_env, pw_pool, vxc_rho, &
-               vxc_tau, ks_env, input)
-      CALL get_qs_env(qs_env, kpoints=renv%kpoints, matrix_ks_kp=matrix_ks_kp, blacs_env=blacs_env, &
-                      para_env=para_env, pw_env=pw_env, ks_env=ks_env, input=input)
+      NULLIFY (rho_g, pw_env, pw_pool, vxc_rho, vxc_tau, ks_env, input)
+      CALL get_qs_env(qs_env, pw_env=pw_env, ks_env=ks_env, input=input)
       renv%xc_section => section_vals_get_subs_vals(input, "DFT%XC")
-      CALL get_kpoint_info(renv%kpoints, kp_range=renv%kp_range, sab_nl=renv%sab_nl)
-      renv%kplocal = renv%kp_range(2) - renv%kp_range(1) + 1
-      renv%nimg = SIZE(matrix_ks_kp, 2)
-      ALLOCATE (renv%xkp(3, kpar%nk))
-      renv%xkp(:, :) = kpar%xkp
-      CALL cp_fm_struct_create(fm_struct, context=blacs_env, nrow_global=kpar%nao, ncol_global=kpar%nao, &
-                               para_env=para_env)
-      ALLOCATE (renv%fmwork(4))
-      DO i = 1, 4
-         CALL cp_fm_create(renv%fmwork(i), fm_struct)
-      END DO
-      CALL cp_fm_struct_release(fm_struct)
-      kpe => renv%kpoints%kp_env(1)%kpoint_env
-      renv%nc = SIZE(kpe%pmat, 1)
-      ALLOCATE (renv%pext(renv%kplocal, renv%nc, 1))
-      DO ikl = 1, renv%kplocal
-         kpe => renv%kpoints%kp_env(ikl)%kpoint_env
-         DO ic = 1, renv%nc
-            CALL cp_fm_create(renv%pext(ikl, ic, 1), kpe%pmat(ic, 1)%matrix_struct)
-         END DO
-      END DO
-      ! scratch operator images with the Kohn-Sham structure
-      CALL dbcsr_allocate_matrix_set(renv%himg, 1, renv%nimg)
-      DO img = 1, renv%nimg
-         ALLOCATE (renv%himg(1, img)%matrix)
-         CALL dbcsr_create(renv%himg(1, img)%matrix, template=matrix_ks_kp(1, img)%matrix)
-         CALL dbcsr_copy(renv%himg(1, img)%matrix, matrix_ks_kp(1, img)%matrix)
-         CALL dbcsr_set(renv%himg(1, img)%matrix, 0.0_dp)
-      END DO
+      CALL renv_init_transform(renv, qs_env, kpar)
 
       ! parent and response densities
-      ALLOCATE (renv%rho_par, renv%rho1)
-      CALL qs_rho_create(renv%rho_par)
-      CALL qs_rho_rebuild(renv%rho_par, qs_env, rebuild_ao=.TRUE., rebuild_grids=.TRUE.)
+      CALL parent_rho(renv, qs_env, kpar, renv%rho_par)
+      ALLOCATE (renv%rho1)
       CALL qs_rho_create(renv%rho1)
       CALL qs_rho_rebuild(renv%rho1, qs_env, rebuild_ao=.TRUE., rebuild_grids=.TRUE.)
-      ALLOCATE (pk(kpar%nao, kpar%nao, kpar%nk), cw(kpar%nao, kpar%nmo))
-      DO ik = 1, kpar%nk
-         DO i = 1, kpar%nmo
-            cw(:, i) = kpar%c(:, i, ik)*kpar%occ(i, ik)
-         END DO
-         CALL zmm('N', 'C', cw, kpar%c(:, :, ik), pk(:, :, ik))
-      END DO
-      CALL qs_rho_get(renv%rho_par, rho_ao_kp=rho_ao_kp)
-      CALL set_images(renv, qs_env, pk, rho_ao_kp)
-      CALL qs_rho_update_rho(renv%rho_par, qs_env)
-      DEALLOCATE (pk, cw)
 
       ! v_Hxc[rho_par] (Hartree with the core charges)
       CALL pw_env_get(pw_env, auxbas_pw_pool=pw_pool)
@@ -686,9 +637,78 @@ CONTAINS
       TYPE(resp_env_type), INTENT(INOUT)                 :: renv
       TYPE(qs_environment_type), POINTER                 :: qs_env
 
-      INTEGER                                            :: ic, ikl
       TYPE(pw_env_type), POINTER                         :: pw_env
       TYPE(pw_pool_type), POINTER                        :: pw_pool
+
+      CALL renv_release_transform(renv)
+      NULLIFY (pw_env, pw_pool)
+      CALL get_qs_env(qs_env, pw_env=pw_env)
+      CALL pw_env_get(pw_env, auxbas_pw_pool=pw_pool)
+      CALL pw_pool%give_back_pw(renv%vhxc_par)
+      CALL qs_rho_release(renv%rho_par)
+      CALL qs_rho_release(renv%rho1)
+      DEALLOCATE (renv%rho_par, renv%rho1)
+   END SUBROUTINE renv_release
+
+! **************************************************************************************************
+!> \brief k-point transform setup: k range, fm work and the external k matrices; scratch images
+!> \param renv ...
+!> \param qs_env ...
+!> \param kpar ...
+! **************************************************************************************************
+   SUBROUTINE renv_init_transform(renv, qs_env, kpar)
+      TYPE(resp_env_type), INTENT(INOUT)                 :: renv
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kpar
+
+      INTEGER                                            :: i, ic, ikl, img
+      TYPE(cp_blacs_env_type), POINTER                   :: blacs_env
+      TYPE(cp_fm_struct_type), POINTER                   :: fm_struct
+      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: matrix_ks_kp
+      TYPE(kpoint_env_type), POINTER                     :: kpe
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+
+      NULLIFY (blacs_env, fm_struct, matrix_ks_kp, kpe, para_env)
+      CALL get_qs_env(qs_env, kpoints=renv%kpoints, matrix_ks_kp=matrix_ks_kp, blacs_env=blacs_env, &
+                      para_env=para_env)
+      CALL get_kpoint_info(renv%kpoints, kp_range=renv%kp_range, sab_nl=renv%sab_nl)
+      renv%kplocal = renv%kp_range(2) - renv%kp_range(1) + 1
+      renv%nimg = SIZE(matrix_ks_kp, 2)
+      ALLOCATE (renv%xkp(3, kpar%nk))
+      renv%xkp(:, :) = kpar%xkp
+      CALL cp_fm_struct_create(fm_struct, context=blacs_env, nrow_global=kpar%nao, ncol_global=kpar%nao, &
+                               para_env=para_env)
+      ALLOCATE (renv%fmwork(4))
+      DO i = 1, 4
+         CALL cp_fm_create(renv%fmwork(i), fm_struct)
+      END DO
+      CALL cp_fm_struct_release(fm_struct)
+      kpe => renv%kpoints%kp_env(1)%kpoint_env
+      renv%nc = SIZE(kpe%pmat, 1)
+      ALLOCATE (renv%pext(renv%kplocal, renv%nc, 1))
+      DO ikl = 1, renv%kplocal
+         kpe => renv%kpoints%kp_env(ikl)%kpoint_env
+         DO ic = 1, renv%nc
+            CALL cp_fm_create(renv%pext(ikl, ic, 1), kpe%pmat(ic, 1)%matrix_struct)
+         END DO
+      END DO
+      CALL dbcsr_allocate_matrix_set(renv%himg, 1, renv%nimg)
+      DO img = 1, renv%nimg
+         ALLOCATE (renv%himg(1, img)%matrix)
+         CALL dbcsr_create(renv%himg(1, img)%matrix, template=matrix_ks_kp(1, img)%matrix)
+         CALL dbcsr_copy(renv%himg(1, img)%matrix, matrix_ks_kp(1, img)%matrix)
+         CALL dbcsr_set(renv%himg(1, img)%matrix, 0.0_dp)
+      END DO
+   END SUBROUTINE renv_init_transform
+
+! **************************************************************************************************
+!> \brief ...
+!> \param renv ...
+! **************************************************************************************************
+   SUBROUTINE renv_release_transform(renv)
+      TYPE(resp_env_type), INTENT(INOUT)                 :: renv
+
+      INTEGER                                            :: ic, ikl
 
       CALL cp_fm_release(renv%fmwork)
       DO ikl = 1, SIZE(renv%pext, 1)
@@ -696,15 +716,73 @@ CONTAINS
             CALL cp_fm_release(renv%pext(ikl, ic, 1))
          END DO
       END DO
-      DEALLOCATE (renv%pext)
+      DEALLOCATE (renv%pext, renv%xkp)
       CALL dbcsr_deallocate_matrix_set(renv%himg)
-      NULLIFY (pw_env, pw_pool)
-      CALL get_qs_env(qs_env, pw_env=pw_env)
-      CALL pw_env_get(pw_env, auxbas_pw_pool=pw_pool)
-      CALL pw_pool%give_back_pw(renv%vhxc_par)
-      CALL qs_rho_release(renv%rho_par)
-      CALL qs_rho_release(renv%rho1)
-      DEALLOCATE (renv%rho_par, renv%rho1, renv%xkp)
-   END SUBROUTINE renv_release
+   END SUBROUTINE renv_release_transform
+
+! **************************************************************************************************
+!> \brief Collocated density of P(k) = C f C^H (a new qs_rho)
+!> \param renv ...
+!> \param qs_env ...
+!> \param kpar ...
+!> \param rho ...
+! **************************************************************************************************
+   SUBROUTINE parent_rho(renv, qs_env, kpar, rho)
+      TYPE(resp_env_type), INTENT(INOUT)                 :: renv
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kpar
+      TYPE(qs_rho_type), POINTER                         :: rho
+
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: cw
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: pk
+      INTEGER                                            :: i, ik
+      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: rho_ao_kp
+
+      NULLIFY (rho_ao_kp)
+      ALLOCATE (rho)
+      CALL qs_rho_create(rho)
+      CALL qs_rho_rebuild(rho, qs_env, rebuild_ao=.TRUE., rebuild_grids=.TRUE.)
+      ALLOCATE (pk(kpar%nao, kpar%nao, kpar%nk), cw(kpar%nao, kpar%nmo))
+      DO ik = 1, kpar%nk
+         DO i = 1, kpar%nmo
+            cw(:, i) = kpar%c(:, i, ik)*kpar%occ(i, ik)
+         END DO
+         CALL zmm('N', 'C', cw, kpar%c(:, :, ik), pk(:, :, ik))
+      END DO
+      CALL qs_rho_get(rho, rho_ao_kp=rho_ao_kp)
+      CALL set_images(renv, qs_env, pk, rho_ao_kp)
+      CALL qs_rho_update_rho(rho, qs_env)
+      DEALLOCATE (pk, cw)
+   END SUBROUTINE parent_rho
+
+! **************************************************************************************************
+!> \brief Parent density of the k-point MOs kpar%c (occupations kpar%occ), for the XC kernel of the
+!>        curvature gradient in force runs (Quickstep then holds the SCF 1 density)
+!> \param qs_env ...
+!> \param kpar ...
+!> \param rho ...
+! **************************************************************************************************
+   SUBROUTINE lrlosc_parent_rho_create(qs_env, kpar, rho)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kpar
+      TYPE(qs_rho_type), POINTER                         :: rho
+
+      TYPE(resp_env_type)                                :: renv
+
+      CALL renv_init_transform(renv, qs_env, kpar)
+      CALL parent_rho(renv, qs_env, kpar, rho)
+      CALL renv_release_transform(renv)
+   END SUBROUTINE lrlosc_parent_rho_create
+
+! **************************************************************************************************
+!> \brief ...
+!> \param rho ...
+! **************************************************************************************************
+   SUBROUTINE lrlosc_parent_rho_release(rho)
+      TYPE(qs_rho_type), POINTER                         :: rho
+
+      CALL qs_rho_release(rho)
+      DEALLOCATE (rho)
+   END SUBROUTINE lrlosc_parent_rho_release
 
 END MODULE lrlosc_parent_response

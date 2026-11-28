@@ -249,8 +249,9 @@ CONTAINS
 !> \param fker ...
 !> \param gga ...
 !> \param rho4 optional (4, npt): rho_a and the grad rho_a of the XC module at the points
+!> \param rho_ext optional density instead of the Quickstep one (the parent density in force runs)
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_xc_pw_points(qs_env, xc_section, xyz, wts, fker, gga, rho4)
+   SUBROUTINE lrlosc_xc_pw_points(qs_env, xc_section, xyz, wts, fker, gga, rho4, rho_ext)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(section_vals_type), POINTER                   :: xc_section
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: xyz
@@ -259,6 +260,7 @@ CONTAINS
       LOGICAL, INTENT(OUT)                               :: gga
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :), &
          OPTIONAL                                        :: rho4
+      TYPE(qs_rho_type), OPTIONAL, POINTER               :: rho_ext
 
       INTEGER                                            :: i, ip, j, k, m, npt
       INTEGER, DIMENSION(2, 3)                           :: bo
@@ -278,6 +280,7 @@ CONTAINS
 
       NULLIFY (pw_env, pw_pool, rho_r, rho, weights, norm_drhoa)
       CALL get_qs_env(qs_env, pw_env=pw_env, rho=rho)
+      IF (PRESENT(rho_ext)) rho => rho_ext
       CALL pw_env_get(pw_env, auxbas_pw_pool=pw_pool)
       CALL qs_rho_get(rho, rho_r=rho_r)
       ! spin-polarized parent density rho_a = rho_b = rho/2 and its second derivatives

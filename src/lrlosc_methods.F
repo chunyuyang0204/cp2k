@@ -40,7 +40,8 @@ MODULE lrlosc_methods
                                               lrlosc_op_dx,&
                                               lrlosc_op_overlap,&
                                               lrlosc_store_build
-   USE lrlosc_forces,                   ONLY: lrlosc_relaxed_state
+   USE lrlosc_forces,                   ONLY: lrlosc_post_scf_forces,&
+                                              lrlosc_relaxed_state
    USE lrlosc_kappa_grad,               ONLY: lrlosc_debug_kappa_gradient,&
                                               lrlosc_debug_parent_direction,&
                                               lrlosc_response_forces
@@ -188,8 +189,8 @@ CONTAINS
          IF (unit_nr > 0) WRITE (unit_nr, '(T3,A)') "LRLOSC| parent MO gauge: largest AO coefficient real"
       END IF
       IF (calc_forces) THEN
-         IF (ctrl%scf_mode /= 1) CALL cp_abort(__LOCATION__, &
-            "lrLOSC2: nuclear forces are implemented for SCF 1 only")
+         IF (ctrl%scf_mode /= 0 .AND. ctrl%scf_mode /= 1) CALL cp_abort(__LOCATION__, &
+            "lrLOSC2: nuclear forces are implemented for SCF 0 and SCF 1")
          NULLIFY (virial)
          CALL get_qs_env(qs_env, virial=virial)
          IF (virial%pv_availability) CALL cp_abort(__LOCATION__, &
@@ -203,11 +204,11 @@ CONTAINS
             IF (kp%nmo /= kp%nao) CALL cp_abort(__LOCATION__, &
                "lrLOSC2 forces of self-localized LOs need all MOs (ADDED_MOS -1, nmo = nao)")
          END IF
+         IF (ctrl%scf_mode == 0 .AND. .NOT. need_resp) CALL cp_abort(__LOCATION__, &
+            "lrLOSC2 SCF 0 forces need self-localized LOs and the computed curvature (the parent response)")
          IF (.NOT. ctrl%force_neglect_response .AND. .NOT. need_resp .AND. &
              (LEN_TRIM(ctrl%lo_file_read) == 0 .OR. LEN_TRIM(ctrl%kappa_file_read) == 0)) &
             CALL cp_abort(__LOCATION__, "lrLOSC2 forces: use LO_FILE_READ together with KAPPA_FILE_READ")
-         IF (need_resp .AND. ctrl%include_xc .AND. ctrl%xc_grid == lrlosc_xc_grid_pw) CALL cp_abort(__LOCATION__, &
-            "lrLOSC2 forces with the XC curvature need XC_GRID ATOMIC (the PW kernel term needs the parent density)")
          IF (LEN_TRIM(ctrl%lo_file_read) > 0 .AND. kp%nmo /= kp%nao) CALL cp_abort(__LOCATION__, &
             "lrLOSC2: forces with LO_FILE_READ need all MOs (ADDED_MOS -1, nmo = nao)")
          IF (ctrl%inner_eps_grad > 1.0E-6_dp) &
@@ -360,6 +361,8 @@ CONTAINS
       CASE (0)
          CALL lrlosc_correction(kp, lo, kappa%kappa_r, energy, deps)
          e_final = e_parent + energy
+         ! the Quickstep total energy is the lrLOSC2 energy (as for SCF 1); forces add the metric term
+         CALL lrlosc_post_scf_forces(qs_env, kp, lo, kappa%kappa_r, energy, unit_nr, calc_forces)
       CASE (1)
          CALL lrlosc_density_scf(qs_env, kp, lo, kappa%kappa_r, ctrl, e_final, energy, eps_dfa, converged, unit_nr, &
                                  e_start=e_parent)

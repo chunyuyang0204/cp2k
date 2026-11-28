@@ -49,6 +49,9 @@ MODULE lrlosc_kappa_grad
                                               lrlosc_store_type
    USE lrlosc_curvature,                ONLY: lrlosc_lo_potential
    USE lrlosc_loc_grad,                 ONLY: lrlosc_loc_gradient
+   USE lrlosc_parent_response,          ONLY: lrlosc_parent_rho_create,&
+                                              lrlosc_parent_rho_release
+   USE qs_rho_types,                    ONLY: qs_rho_type
    USE lrlosc_xc_grad,                  ONLY: lrlosc_xc_kappa_grad
    USE lrlosc_types,                    ONLY: lrlosc_control_type,&
                                               lrlosc_degen_none,&
@@ -56,7 +59,8 @@ MODULE lrlosc_kappa_grad
                                               lrlosc_kappa_type,&
                                               lrlosc_kp_type,&
                                               lrlosc_lo_type,&
-                                              lrlosc_metric_overlap
+                                              lrlosc_metric_overlap,&
+                                              lrlosc_xc_grid_pw
    USE mathconstants,                   ONLY: twopi
    USE message_passing,                 ONLY: mp_para_env_type
    USE particle_types,                  ONLY: particle_type
@@ -557,8 +561,10 @@ CONTAINS
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: grad
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: gr
       TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
+      TYPE(qs_rho_type), POINTER                         :: rho_par
 
       CALL timeset(routineN, handle)
+      NULLIFY (rho_par)
       nk = kp%nk
       nao = kp%nao
       nmo = kp%nmo
@@ -604,8 +610,17 @@ CONTAINS
       CALL lrlosc_lo_records_adjoint(kpp, ri, orb, op, op_range, para_env, nlo, lo%c_lo, rdb, clo_bar, &
                                      c_mo=kpp%c, tbar=tbar, cmo_bar=cpar)
       DEALLOCATE (tbar)
-      IF (ctrl%include_xc) CALL lrlosc_xc_kappa_grad(qs_env, kpp, orb, lo%c_lo, ctrl, g_q, grad, kxc, clo_bar, &
-                                                     cpar_bar=cpar)
+      IF (ctrl%include_xc) THEN
+         IF (ctrl%xc_grid == lrlosc_xc_grid_pw) THEN
+            ! the kernel of the parent density (Quickstep holds the SCF 1 density now)
+            CALL lrlosc_parent_rho_create(qs_env, kpp, rho_par)
+            CALL lrlosc_xc_kappa_grad(qs_env, kpp, orb, lo%c_lo, ctrl, g_q, grad, kxc, clo_bar, &
+                                      cpar_bar=cpar, rho_par=rho_par)
+            CALL lrlosc_parent_rho_release(rho_par)
+         ELSE
+            CALL lrlosc_xc_kappa_grad(qs_env, kpp, orb, lo%c_lo, ctrl, g_q, grad, kxc, clo_bar, cpar_bar=cpar)
+         END IF
+      END IF
       ! to the MO coordinates of the localization: kpp%c = loc_c Q, Q = loc_c^H S kpp%c
       ALLOCATE (qmat(nmo, nmo), t3(nao, nmo))
       DO ik = 1, nk
@@ -624,6 +639,23 @@ CONTAINS
 
       ! E_L at fixed kappa: Cbar += (2/Nk) S P S C_lo V_k, P of the SCF 1 orbitals
       CALL lrlosc_lo_potential(kp, lo%lo2co, kappa%kappa_r, e_l, vk)
+      ! SCF 0: lam comes from the parent MOs themselves, Cbar_par += 2 w_k S Q S C f (Q = C_lo V C_lo^H)
+      IF (ctrl%scf_mode == 0) THEN
+         ALLOCATE (qmat(nao, nao), t3(nao, nmo))
+         DO ik = 1, nk
+            CALL zmm('N', 'N', lo%c_lo(:, :, ik), vk(:, :, ik), t1)
+            CALL zmm('N', 'C', t1, lo%c_lo(:, :, ik), qmat)
+            ! in the localization coordinates of cpar (P = C f C^H is the same in every MO gauge)
+            CALL zmm('N', 'N', kp%s(:, :, ik), lo%loc_c(:, :, ik), t3)
+            DO n = 1, nmo
+               t3(:, n) = t3(:, n)*kpp%occ(n, ik)
+            END DO
+            CALL zmm('N', 'N', qmat, t3, t2(:, 1:nmo))
+            CALL zmm('N', 'N', kp%s(:, :, ik), t2(:, 1:nmo), cpar(:, :, ik), alpha=CMPLX(2.0_dp*kp%wkp(ik), 0.0_dp, &
+                                                                                               KIND=dp), beta=z_one)
+         END DO
+         DEALLOCATE (qmat, t3)
+      END IF
       DO ik = 1, nk
          pmat = z_zero
          DO n = 1, nmo

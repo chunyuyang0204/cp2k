@@ -43,6 +43,7 @@ MODULE lrlosc_xc_grad
                                               section_vals_val_get
    USE kinds,                           ONLY: dp
    USE lrlosc_integrals,                ONLY: lrlosc_basis_type
+   USE lrlosc_kp_data,                  ONLY: lrlosc_rs_to_k
    USE lrlosc_linalg,                   ONLY: z_one,&
                                               z_zero,&
                                               zmm
@@ -109,9 +110,10 @@ CONTAINS
 !> \param kval K evaluated on the same quadrature
 !> \param clo_bar optional (nao, nlo, nk), accumulated: adjoint of C_lo (LO fields lo = AO C_lo)
 !> \param cpar_bar optional (nao, nmo, nk), accumulated: adjoint of the occupied parent MOs of the kernel
-!>        density (ATOMIC grid; psi = AO C_occ)
+!>        density (ATOMIC: psi = AO C_occ; PW: Cbar_i = 2 w_k f_i V_k C_i from the kernel potential)
+!> \param rho_par optional parent density of the PW kernel (Quickstep holds the SCF 1 density then)
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_xc_kappa_grad(qs_env, kp, orb, c_lo, ctrl, g_q, grad, kval, clo_bar, cpar_bar)
+   SUBROUTINE lrlosc_xc_kappa_grad(qs_env, kp, orb, c_lo, ctrl, g_q, grad, kval, clo_bar, cpar_bar, rho_par)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_basis_type), INTENT(IN)                :: orb
@@ -121,6 +123,7 @@ CONTAINS
       REAL(KIND=dp), INTENT(OUT)                         :: kval
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(INOUT), &
          OPTIONAL                                        :: clo_bar, cpar_bar
+      TYPE(qs_rho_type), OPTIONAL, POINTER               :: rho_par
 
       CHARACTER(len=*), PARAMETER :: routineN = 'lrlosc_xc_kappa_grad'
 
@@ -157,7 +160,7 @@ CONTAINS
             "lrLOSC2 XC curvature gradient on the plane-wave grid needs XC_SMOOTH_RHO NONE")
          ! fixed grid points (owner 0); the kernel and its differences come from one route, the
          ! debug print "K_xc forward / gradient grid" compares it with the plane-wave kernel
-         CALL lrlosc_xc_pw_points(qs_env, xc_section, xyz, wts, fker, gga, rho4)
+         CALL lrlosc_xc_pw_points(qs_env, xc_section, xyz, wts, fker, gga, rho4, rho_par)
          npt = SIZE(wts)
          ALLOCATE (owner(npt))
          owner = 0
@@ -301,9 +304,7 @@ CONTAINS
       IF (PRESENT(clo_bar)) clo_bar(:, :, :) = clo_bar + cbt
       DEALLOCATE (cbt)
       IF (pw) THEN
-         IF (PRESENT(cpar_bar)) CALL cp_abort(__LOCATION__, &
-            "lrLOSC2: the parent-MO adjoint of the plane-wave XC kernel is not implemented")
-         CALL pw_kernel_force(qs_env, xc_section, tz, gga, gl)
+         CALL pw_kernel_force(qs_env, xc_section, tz, gga, gl, kp, rho_par, cpar_bar)
          kval = SUM(wts*fval)
          CALL para_env%sum(kval)
          CALL para_env%sum(gl)
@@ -428,14 +429,25 @@ CONTAINS
 !> \param tz (4, npt) on this rank's grid points, in the order of lrlosc_xc_pw_points
 !> \param gga ...
 !> \param gl (3, natom), accumulated (this rank's part)
+!> \param kp parent state (MOs, occupations, k weights)
+!> \param rho_par optional parent density (default: Quickstep density)
+!> \param cpar_bar optional parent-MO adjoint, accumulated (replicated)
 ! **************************************************************************************************
-   SUBROUTINE pw_kernel_force(qs_env, xc_section, tz, gga, gl)
+   SUBROUTINE pw_kernel_force(qs_env, xc_section, tz, gga, gl, kp, rho_par, cpar_bar)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(section_vals_type), POINTER                   :: xc_section
       REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: tz
       LOGICAL, INTENT(IN)                                :: gga
       REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT)      :: gl
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
+      TYPE(qs_rho_type), OPTIONAL, POINTER               :: rho_par
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(INOUT), &
+         OPTIONAL                                        :: cpar_bar
 
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: vc
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: vk
+      INTEGER                                            :: ik, n
+      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: h2
       INTEGER                                            :: deriv_id, i, iatom, idir, img, ip, j, k, &
                                                             natom, nimg
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_of_kind, kind_of, natom_of_kind
@@ -461,6 +473,7 @@ CONTAINS
       CALL get_qs_env(qs_env, pw_env=pw_env, rho=rho, matrix_ks_kp=matrix_ks_kp, force=force, &
                       atomic_kind_set=atomic_kind_set, subsys=subsys, virial=virial, natom=natom)
       CALL pw_env_get(pw_env, auxbas_pw_pool=pw_pool)
+      IF (PRESENT(rho_par)) rho => rho_par
       CALL qs_rho_get(rho, rho_ao_kp=rho_ao_kp)
       CALL section_vals_val_get(xc_section, "XC_GRID%XC_DERIV", i_val=deriv_id)
 
@@ -538,6 +551,23 @@ CONTAINS
       END DO
       virial%pv_virial = pv_save
       DEALLOCATE (fsave, atom_of_kind, kind_of)
+      ! parent MOs: dK = sum_k w_k Tr[V_k dP_k], P_k = C f C^H: Cbar_i += 2 w_k f_i V_k C_i
+      IF (PRESENT(cpar_bar)) THEN
+         ALLOCATE (h2(1, nimg), vk(kp%nao, kp%nao, kp%nk), vc(kp%nao, kp%nmo))
+         DO img = 1, nimg
+            h2(1, img)%matrix => hmat(img)%matrix
+         END DO
+         CALL lrlosc_rs_to_k(qs_env, h2, 1, kp%xkp, vk)
+         DEALLOCATE (h2)
+         DO ik = 1, kp%nk
+            vk(:, :, ik) = 0.5_dp*(vk(:, :, ik) + CONJG(TRANSPOSE(vk(:, :, ik))))
+            CALL zmm('N', 'N', vk(:, :, ik), kp%c(:, :, ik), vc)
+            DO n = 1, kp%nmo
+               cpar_bar(:, n, ik) = cpar_bar(:, n, ik) + 2.0_dp*kp%wkp(ik)*kp%occ(n, ik)*vc(:, n)
+            END DO
+         END DO
+         DEALLOCATE (vk, vc)
+      END IF
       CALL dbcsr_deallocate_matrix_set(hmat)
       CALL pw_pool%give_back_pw(v)
    END SUBROUTINE pw_kernel_force

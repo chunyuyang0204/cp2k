@@ -28,8 +28,13 @@
 ! **************************************************************************************************
 MODULE lrlosc_forces
    USE cp_blacs_env,                    ONLY: cp_blacs_env_type
-   USE cp_dbcsr_api,                    ONLY: dbcsr_p_type,&
+   USE cp_dbcsr_api,                    ONLY: dbcsr_add,&
+                                              dbcsr_copy,&
+                                              dbcsr_create,&
+                                              dbcsr_p_type,&
                                               dbcsr_set
+   USE cp_dbcsr_operations,             ONLY: dbcsr_allocate_matrix_set,&
+                                              dbcsr_deallocate_matrix_set
    USE cp_fm_struct,                    ONLY: cp_fm_struct_create,&
                                               cp_fm_struct_release,&
                                               cp_fm_struct_type
@@ -62,7 +67,7 @@ MODULE lrlosc_forces
 
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'lrlosc_forces'
 
-   PUBLIC :: lrlosc_relaxed_state
+   PUBLIC :: lrlosc_relaxed_state, lrlosc_post_scf_forces
 
 CONTAINS
 
@@ -331,5 +336,92 @@ CONTAINS
       CALL zmm('N', 'C', t, c_ref, a, beta=z_one)
       DEALLOCATE (b, m, sc, t, u, y, g, gm)
    END SUBROUTINE file_metric_term
+
+! **************************************************************************************************
+!> \brief SCF 0: Quickstep keeps the parent state; the lrLOSC2 energy is added to its total energy and,
+!>        for forces, the explicit metric term -A (A = P S Q + Q S P of the parent density) to the
+!>        parent W in matrix_w_kp
+!> \param qs_env ...
+!> \param kp parent state
+!> \param lo ...
+!> \param kappa_r ...
+!> \param e_losc energy correction
+!> \param unit_nr ...
+!> \param calc_forces add the metric term to matrix_w_kp
+! **************************************************************************************************
+   SUBROUTINE lrlosc_post_scf_forces(qs_env, kp, lo, kappa_r, e_losc, unit_nr, calc_forces)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
+      TYPE(lrlosc_lo_type), INTENT(IN)                   :: lo
+      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(IN)      :: kappa_r
+      REAL(KIND=dp), INTENT(IN)                          :: e_losc
+      INTEGER, INTENT(IN)                                :: unit_nr
+      LOGICAL, INTENT(IN)                                :: calc_forces
+
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: amat, cw, pmat, qmat, t1
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: vk
+      INTEGER                                            :: i, ik, ik_loc, img, nao
+      INTEGER, DIMENSION(2)                              :: kp_range
+      REAL(KIND=dp)                                      :: e_tmp
+      TYPE(cp_blacs_env_type), POINTER                   :: blacs_env
+      TYPE(cp_fm_struct_type), POINTER                   :: fm_struct
+      TYPE(cp_fm_type), ALLOCATABLE, DIMENSION(:)        :: fmwork
+      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: matrix_s_kp, matrix_w_kp, wtmp
+      TYPE(kpoint_env_type), POINTER                     :: kpe
+      TYPE(kpoint_type), POINTER                         :: kpoints
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+      TYPE(neighbor_list_set_p_type), DIMENSION(:), &
+         POINTER                                         :: sab_nl
+      TYPE(qs_energy_type), POINTER                      :: energy
+
+      NULLIFY (blacs_env, fm_struct, matrix_s_kp, matrix_w_kp, wtmp, kpe, kpoints, para_env, sab_nl, energy)
+      CALL get_qs_env(qs_env, energy=energy, kpoints=kpoints, matrix_s_kp=matrix_s_kp, &
+                      matrix_w_kp=matrix_w_kp, para_env=para_env, blacs_env=blacs_env)
+      energy%lrlosc = e_losc
+      energy%total = energy%total + e_losc
+      IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,T56,F25.12)') "LRLOSC| Quickstep total energy incl. lrLOSC [Hartree]", &
+         energy%total
+      IF (.NOT. calc_forces) RETURN
+      IF (.NOT. ASSOCIATED(matrix_w_kp)) CPABORT("lrLOSC2 forces: matrix_w_kp is not allocated")
+      CALL get_kpoint_info(kpoints, kp_range=kp_range, sab_nl=sab_nl)
+      nao = kp%nao
+      ALLOCATE (vk(lo%nlo, lo%nlo, kp%nk), amat(nao, nao), cw(nao, kp%nmo), pmat(nao, nao), qmat(nao, nao), &
+                t1(nao, nao))
+      CALL lrlosc_lo_potential(kp, lo%lo2co, kappa_r, e_tmp, vk)
+      DO ik = kp_range(1), kp_range(2)
+         ik_loc = ik - kp_range(1) + 1
+         kpe => kpoints%kp_env(ik_loc)%kpoint_env
+         DO i = 1, kp%nmo
+            cw(:, i) = kp%c(:, i, ik)*kp%occ(i, ik)
+         END DO
+         CALL zmm('N', 'C', cw, kp%c(:, :, ik), pmat)
+         CALL lo_operator(lo%c_lo(:, :, ik), vk(:, :, ik), qmat)
+         CALL zmm('N', 'N', kp%s(:, :, ik), qmat, t1)
+         CALL zmm('N', 'N', pmat, t1, amat)
+         amat(:, :) = -(amat + CONJG(TRANSPOSE(amat)))
+         CALL cp_fm_set_submatrix(kpe%wmat(1, 1), REAL(amat, dp))
+         IF (SIZE(kpe%wmat, 1) > 1) CALL cp_fm_set_submatrix(kpe%wmat(2, 1), AIMAG(amat))
+      END DO
+      DEALLOCATE (vk, amat, cw, pmat, qmat, t1)
+      CALL cp_fm_struct_create(fm_struct, context=blacs_env, nrow_global=nao, ncol_global=nao, para_env=para_env)
+      ALLOCATE (fmwork(4))
+      DO i = 1, SIZE(fmwork)
+         CALL cp_fm_create(fmwork(i), fm_struct)
+      END DO
+      CALL cp_fm_struct_release(fm_struct)
+      CALL dbcsr_allocate_matrix_set(wtmp, 1, SIZE(matrix_w_kp, 2))
+      DO img = 1, SIZE(matrix_w_kp, 2)
+         ALLOCATE (wtmp(1, img)%matrix)
+         CALL dbcsr_create(wtmp(1, img)%matrix, template=matrix_w_kp(1, img)%matrix)
+         CALL dbcsr_copy(wtmp(1, img)%matrix, matrix_w_kp(1, img)%matrix)
+         CALL dbcsr_set(wtmp(1, img)%matrix, 0.0_dp)
+      END DO
+      CALL kpoint_density_transform(kpoints, wtmp, .TRUE., matrix_s_kp(1, 1)%matrix, sab_nl, fmwork)
+      CALL cp_fm_release(fmwork)
+      DO img = 1, SIZE(matrix_w_kp, 2)
+         CALL dbcsr_add(matrix_w_kp(1, img)%matrix, wtmp(1, img)%matrix, 1.0_dp, 1.0_dp)
+      END DO
+      CALL dbcsr_deallocate_matrix_set(wtmp)
+   END SUBROUTINE lrlosc_post_scf_forces
 
 END MODULE lrlosc_forces

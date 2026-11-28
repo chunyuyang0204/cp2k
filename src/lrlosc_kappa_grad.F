@@ -55,6 +55,7 @@ MODULE lrlosc_kappa_grad
    USE lrlosc_xc_grad,                  ONLY: lrlosc_xc_kappa_grad
    USE lrlosc_types,                    ONLY: lrlosc_control_type,&
                                               lrlosc_degen_none,&
+                                              lrlosc_degen_smoothstep,&
                                               lrlosc_head_gb,&
                                               lrlosc_kappa_type,&
                                               lrlosc_kp_type,&
@@ -102,9 +103,12 @@ CONTAINS
 !> \param tbar_out adjoint of the T records of every pair (ntr, naux, npair), replicated:
 !>        Tbar_p = 2 s T_p Omega_q^T, s = spin w_k/gap (the parent-MO side)
 !> \param eps_bar parent-energy adjoint through the gaps (nmo, nk), accumulated (replicated)
+!> \param clo_bar DEGENERATE_RESPONSE: C_lo adjoint of the occupation rows, accumulated (replicated)
+!> \param cpar_bar DEGENERATE_RESPONSE: parent-MO adjoint of the occupation rows, accumulated (replicated)
 ! **************************************************************************************************
    SUBROUTINE lrlosc_coulomb_kappa_grad(qs_env, kp, ctrl, lo, store, ri, orb, op, op_range, m_q, v_q, g_q, &
-                                        para_env, grad, part, kpart, rd_bar_out, tbar_out, eps_bar)
+                                        para_env, grad, part, kpart, rd_bar_out, tbar_out, eps_bar, clo_bar, &
+                                        cpar_bar)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_control_type), INTENT(IN)              :: ctrl
@@ -124,6 +128,8 @@ CONTAINS
          OPTIONAL                                        :: tbar_out
       REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT), &
          OPTIONAL                                        :: eps_bar
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(INOUT), &
+         OPTIONAL                                        :: clo_bar, cpar_bar
 
       CHARACTER(len=*), PARAMETER :: routineN = 'lrlosc_coulomb_kappa_grad'
       REAL(KIND=dp), PARAMETER                           :: spin = 4.0_dp
@@ -137,10 +143,16 @@ CONTAINS
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: ebl
 
       CALL timeset(routineN, handle)
-      IF (ctrl%degen_response /= lrlosc_degen_none) CALL cp_abort(__LOCATION__, &
-         "lrLOSC2 curvature gradient: DEGENERATE_RESPONSE is not implemented yet")
       mode = 0
       IF (PRESENT(part)) mode = part
+      IF (ctrl%degen_response /= lrlosc_degen_none .AND. ctrl%screening) THEN
+         IF (mode /= 0) CALL cp_abort(__LOCATION__, &
+            "lrLOSC2 DEBUG_KAPPA_PART 1/2 are not implemented with DEGENERATE_RESPONSE")
+         CALL coulomb_occ_kappa_grad(qs_env, kp, ctrl, lo, store, ri, orb, op, op_range, m_q, v_q, g_q, &
+                                     para_env, grad, rd_bar_out, tbar_out, eps_bar, clo_bar, cpar_bar)
+         CALL timestop(handle)
+         RETURN
+      END IF
       kp_val = 0.0_dp
       nk = kp%nk
       nlo = lo%nlo
@@ -270,6 +282,415 @@ CONTAINS
    END SUBROUTINE lrlosc_coulomb_kappa_grad
 
 ! **************************************************************************************************
+!> \brief Curvature gradient with the occupation-constrained response (DEGENERATE_RESPONSE), both
+!>        orientations, spin 2 (lrlosc_rpa_coulomb):
+!>          kappa = D^H eps^-1 D + A M A^H,  A = D^H eps^-1 X,  M = T K T^H = f(J^H J, G),
+!>          G = sum_c J_c^H J_c/g_c - X^H eps^-1 X,  X = T_w Xi,  Xi = sum_c sqrt(spin w) raw_c J_c/g_c,
+!>          eps = 1 + T_w Pi T_w^H,  Pi = sum_c (spin w/g_c) raw_c raw_c^H,
+!>          J_c,n = sqrt(w) <LO_n|l><r|LO_n> (lo2co = C_lo^H S C of the parent MOs).
+!>        The record adjoints of every pair go to lrlosc_store_force; the lo2co adjoint gives C_lo,
+!>        parent-MO and explicit overlap terms.
+!> \param qs_env ...
+!> \param kp parent state
+!> \param ctrl ...
+!> \param lo ...
+!> \param store ...
+!> \param ri ...
+!> \param orb ...
+!> \param op ...
+!> \param op_range ...
+!> \param m_q ...
+!> \param v_q ...
+!> \param g_q ...
+!> \param para_env ...
+!> \param grad ...
+!> \param rd_bar_out ...
+!> \param tbar_out ...
+!> \param eps_bar ...
+!> \param clo_bar ...
+!> \param cpar_bar ...
+! **************************************************************************************************
+   SUBROUTINE coulomb_occ_kappa_grad(qs_env, kp, ctrl, lo, store, ri, orb, op, op_range, m_q, v_q, g_q, &
+                                     para_env, grad, rd_bar_out, tbar_out, eps_bar, clo_bar, cpar_bar)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
+      TYPE(lrlosc_control_type), INTENT(IN)              :: ctrl
+      TYPE(lrlosc_lo_type), INTENT(IN)                   :: lo
+      TYPE(lrlosc_store_type), INTENT(INOUT)             :: store
+      TYPE(lrlosc_basis_type), INTENT(IN)                :: ri, orb
+      TYPE(coulomb_operator_type), INTENT(IN)            :: op
+      REAL(KIND=dp), INTENT(IN)                          :: op_range
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: m_q, v_q, g_q
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT)      :: grad
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(OUT), &
+         OPTIONAL                                        :: rd_bar_out, tbar_out
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT), &
+         OPTIONAL                                        :: eps_bar
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(INOUT), &
+         OPTIONAL                                        :: clo_bar, cpar_bar
+
+      REAL(KIND=dp), PARAMETER                           :: spin = 2.0_dp
+
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: jb, jr, raw, rawb
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :) :: abar, amat, dbar, dmat, eps, epsbar, g, gmat, gmbar, &
+                                                        gram, grambar, igram, mmat, mbar, minv, pim, rd, t, &
+                                                        tbar, tbuf, tmp, vsq, w1, w2, xbar, xi, xibar, xm, &
+                                                        yd, yx, sb, cs
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: bb, lo2co, m_bar, omega_q, rd_bar, s_bar, tbp, v_bar
+      INTEGER                                            :: i, ia, ik, ikq, iori, iq, j, l, lt0, naux, nk, nlo, &
+                                                            nmo, nocc, ntr, p, pt, rt0
+      LOGICAL                                            :: rev
+      REAL(KIND=dp)                                      :: a, gap, gb, op_range_s, sc, wk
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: ebl
+      TYPE(coulomb_operator_type)                        :: op_s
+
+      nk = kp%nk
+      nlo = lo%nlo
+      nmo = kp%nmo
+      nocc = kp%nocc
+      naux = ri%nbf
+      ntr = store%ntr
+      ALLOCATE (omega_q(naux, naux, nk), rd_bar(naux, nlo, nk), m_bar(naux, naux, nk), v_bar(naux, naux, nk), &
+                tbp(MAX(ntr, 1), naux, nk*nk), bb(nlo, nmo, nk), lo2co(nlo, nmo, nk), ebl(nmo, nk))
+      ALLOCATE (minv(naux, naux), vsq(naux, naux), t(naux, naux), eps(naux, naux), epsbar(naux, naux), &
+                pim(naux, naux), rd(naux, nlo), dmat(naux, nlo), xi(naux, nlo), xm(naux, nlo), yd(naux, nlo), &
+                yx(naux, nlo), dbar(naux, nlo), xbar(naux, nlo), xibar(naux, nlo), g(nlo, nlo), gram(nlo, nlo), &
+                igram(nlo, nlo), gmat(nlo, nlo), amat(nlo, nlo), abar(nlo, nlo), mmat(nlo, nlo), mbar(nlo, nlo), &
+                grambar(nlo, nlo), gmbar(nlo, nlo), tbar(naux, naux), tmp(naux, naux), w1(naux, nlo), &
+                w2(nlo, nlo), tbuf(MAX(ntr, 1), naux), raw(naux), rawb(naux), jr(nlo), jb(nlo))
+      tbp = z_zero
+      bb = z_zero
+      ebl = 0.0_dp
+      ! occupation rows of the parent MOs: lo2co = C_lo^H S C
+      ALLOCATE (cs(kp%nao, nmo))
+      DO ik = 1, nk
+         CALL zmm('N', 'N', kp%s(:, :, ik), kp%c(:, :, ik), cs)
+         CALL zmm('C', 'N', lo%c_lo(:, :, ik), cs, lo2co(:, :, ik))
+      END DO
+      DEALLOCATE (cs)
+
+      DO iq = 1, nk
+         minv(:, :) = m_q(:, :, iq)
+         CALL herm_power(minv, -1.0_dp, ctrl%eps_ri_metric)
+         vsq(:, :) = v_q(:, :, iq)
+         CALL herm_power(vsq, 0.5_dp, ctrl%eps_coulomb)
+         CALL zmm('N', 'N', vsq, minv, t)
+         rd = z_zero
+         pim = z_zero
+         xi = z_zero
+         gram = z_zero
+         igram = z_zero
+         DO ik = 1, nk
+            p = lrlosc_pair(store, ik, iq)
+            IF (store%owner(p) /= para_env%mepos) CYCLE
+            ikq = kp%kpq(ik, iq)
+            wk = kp%wkp(ik)
+            rd(:, :) = rd + wk*TRANSPOSE(store%dmem(:, :, store%slot_d(p)))
+            DO iori = 1, 2
+               CALL transitions(iori)
+               DO ia = 1, ntr
+                  CALL one_transition(ia)
+                  sc = spin*wk/gap
+                  a = SQRT(spin*wk)/gap
+                  DO l = 1, naux
+                     pim(:, l) = pim(:, l) + sc*raw*CONJG(raw(l))
+                  END DO
+                  DO l = 1, nlo
+                     xi(:, l) = xi(:, l) + a*raw*jr(l)
+                     gram(:, l) = gram(:, l) + CONJG(jr)*jr(l)
+                     igram(:, l) = igram(:, l) + CONJG(jr)*jr(l)/gap
+                  END DO
+               END DO
+            END DO
+         END DO
+         CALL para_env%sum(rd)
+         CALL para_env%sum(pim)
+         CALL para_env%sum(xi)
+         CALL para_env%sum(gram)
+         CALL para_env%sum(igram)
+         CALL zmm('N', 'N', t, rd, dmat)
+         CALL zmm('N', 'N', t, xi, xm)
+         CALL zmm('N', 'C', pim, t, tmp)
+         CALL zmm('N', 'N', t, tmp, eps)
+         eps(:, :) = 0.5_dp*(eps + CONJG(TRANSPOSE(eps))) + identity(naux)
+         yd(:, :) = dmat
+         CALL chol_solve(eps, yd)
+         yx(:, :) = xm
+         CALL chol_solve(eps, yx)
+         CALL zmm('C', 'N', dmat, yx, amat)
+         CALL zmm('C', 'N', xm, yx, gmat)
+         gmat(:, :) = igram - 0.5_dp*(gmat + CONJG(TRANSPOSE(gmat)))
+         g(:, :) = 0.5_dp*(g_q(:, :, iq) + CONJG(TRANSPOSE(g_q(:, :, iq))))
+         ! Mbar = A^H g A, then M and the kernel adjoint (gram, G)
+         CALL zmm('N', 'N', g, amat, w2)
+         CALL zmm('C', 'N', amat, w2, mbar)
+         CALL occ_kernel_adjoint(gram, gmat, ctrl, mbar, mmat, grambar, gmbar)
+         ! Abar = 2 g A M
+         CALL zmm('N', 'N', w2, mmat, abar, alpha=(2.0_dp, 0.0_dp))
+         ! Dbar = 2 Y_D g + Y_X Abar^H, Xbar = Y_D Abar - 2 Y_X Gbar,
+         ! epsbar = -Y_D g Y_D^H - Y_D Abar Y_X^H + Y_X Gbar Y_X^H
+         CALL zmm('N', 'N', yd, g, dbar, alpha=(2.0_dp, 0.0_dp))
+         CALL zmm('N', 'C', yx, abar, dbar, beta=z_one)
+         CALL zmm('N', 'N', yd, abar, xbar)
+         CALL zmm('N', 'N', yx, gmbar, xbar, alpha=(-2.0_dp, 0.0_dp), beta=z_one)
+         CALL zmm('N', 'N', yd, g, w1)
+         CALL zmm('N', 'C', w1, yd, epsbar, alpha=(-1.0_dp, 0.0_dp))
+         CALL zmm('N', 'N', yd, abar, w1)
+         CALL zmm('N', 'C', w1, yx, epsbar, alpha=(-1.0_dp, 0.0_dp), beta=z_one)
+         CALL zmm('N', 'N', yx, gmbar, w1)
+         CALL zmm('N', 'C', w1, yx, epsbar, beta=z_one)
+         epsbar(:, :) = 0.5_dp*(epsbar + CONJG(TRANSPOSE(epsbar)))
+         ! Omega = T^H epsbar T, Rbar_D = T^H Dbar, Xibar = T^H Xbar
+         CALL zmm('N', 'N', epsbar, t, tmp)
+         CALL zmm('C', 'N', t, tmp, omega_q(:, :, iq))
+         CALL zmm('C', 'N', t, dbar, rd_bar(:, :, iq))
+         CALL zmm('C', 'N', t, xbar, xibar)
+         ! Tbar = Dbar R_D^H + Xbar Xi^H + 2 epsbar T Pi
+         CALL zmm('N', 'C', dbar, rd, tbar)
+         CALL zmm('N', 'C', xbar, xi, tbar, beta=z_one)
+         CALL zmm('N', 'N', tmp, pim, tbar, alpha=(2.0_dp, 0.0_dp), beta=z_one)
+         CALL zmm('N', 'N', tbar, minv, tmp)
+         CALL herm_power_adjoint(v_q(:, :, iq), 0.5_dp, ctrl%eps_coulomb, tmp, v_bar(:, :, iq))
+         CALL zmm('N', 'N', vsq, tbar, tmp)
+         CALL herm_power_adjoint(m_q(:, :, iq), -1.0_dp, ctrl%eps_ri_metric, tmp, m_bar(:, :, iq))
+         ! transitions: record, gap and occupation-row adjoints
+         DO ik = 1, nk
+            p = lrlosc_pair(store, ik, iq)
+            IF (store%owner(p) /= para_env%mepos) CYCLE
+            ikq = kp%kpq(ik, iq)
+            wk = kp%wkp(ik)
+            DO iori = 1, 2
+               CALL transitions(iori)
+               DO ia = 1, ntr
+                  CALL one_transition(ia)
+                  sc = spin*wk/gap
+                  a = SQRT(spin*wk)/gap
+                  ! rawbar = 2 s Omega raw + a Xibar J^H
+                  rawb(:) = 2.0_dp*sc*MATMUL(omega_q(:, :, iq), raw) + a*MATMUL(xibar, CONJG(jr))
+                  ! gap: s, a and the 1/g of igram
+                  gb = -sc/gap*REAL(DOT_PRODUCT(raw, MATMUL(omega_q(:, :, iq), raw)), dp) &
+                       - a/gap*REAL(DOT_PRODUCT(raw, MATMUL(xibar, CONJG(jr))), dp) &
+                       - REAL(SUM(jr*MATMUL(gmbar, CONJG(jr))), dp)/gap**2
+                  ! Jbar = a raw^H Xibar + J (Grambar + Grambar^H) + J (Gbar + Gbar^H)/g
+                  jb(:) = a*MATMUL(CONJG(raw), xibar) + MATMUL(jr, grambar + CONJG(TRANSPOSE(grambar))) + &
+                          MATMUL(jr, gmbar + CONJG(TRANSPOSE(gmbar)))/gap
+                  i = MODULO(ia - 1, nocc) + 1
+                  j = (ia - 1)/nocc + 1
+                  IF (rev) THEN
+                     tbp(ia, :, pt) = tbp(ia, :, pt) + CONJG(rawb)
+                     ebl(nocc + j, ik) = ebl(nocc + j, ik) + gb
+                     ebl(i, ikq) = ebl(i, ikq) - gb
+                     bb(:, nocc + j, ik) = bb(:, nocc + j, ik) + SQRT(wk)*jb*lo2co(:, i, ikq)
+                     bb(:, i, ikq) = bb(:, i, ikq) + SQRT(wk)*CONJG(jb)*lo2co(:, nocc + j, ik)
+                  ELSE
+                     tbp(ia, :, p) = tbp(ia, :, p) + rawb
+                     ebl(nocc + j, ikq) = ebl(nocc + j, ikq) + gb
+                     ebl(i, ik) = ebl(i, ik) - gb
+                     bb(:, i, ik) = bb(:, i, ik) + SQRT(wk)*jb*lo2co(:, nocc + j, ikq)
+                     bb(:, nocc + j, ikq) = bb(:, nocc + j, ikq) + SQRT(wk)*CONJG(jb)*lo2co(:, i, ik)
+                  END IF
+               END DO
+            END DO
+         END DO
+      END DO
+      CALL para_env%sum(tbp)
+      CALL para_env%sum(bb)
+      CALL para_env%sum(ebl)
+
+      ! explicit gradient: records, RI matrices, and the overlap in lo2co = C_lo^H S C (Sbar = C_lo B C^H)
+      CALL lrlosc_store_force(store, kp, ri, orb, op, op_range, para_env, kp%c, nlo, lo%c_lo, omega_q, rd_bar, &
+                              spin, ctrl%max_memory, grad, tbar_pairs=tbp)
+      CALL lrlosc_coulomb_q_force(qs_env, kp, ri, ctrl%ri_metric == lrlosc_metric_overlap, ctrl%ri_omega, &
+                                  ctrl%eps_integral, m_bar, v_bar, grad)
+      ALLOCATE (s_bar(kp%nao, kp%nao, nk), sb(kp%nao, nmo), cs(kp%nao, nmo))
+      DO ik = 1, nk
+         CALL zmm('N', 'N', lo%c_lo(:, :, ik), bb(:, :, ik), sb)
+         CALL zmm('N', 'C', sb, kp%c(:, :, ik), s_bar(:, :, ik))
+         ! Cbar_par += S C_lo B, Cbar_lo += S C B^H
+         IF (PRESENT(cpar_bar)) CALL zmm('N', 'N', kp%s(:, :, ik), sb, cpar_bar(:, :, ik), beta=z_one)
+         IF (PRESENT(clo_bar)) THEN
+            CALL zmm('N', 'N', kp%s(:, :, ik), kp%c(:, :, ik), cs)
+            CALL zmm('N', 'C', cs, bb(:, :, ik), clo_bar(:, :, ik), beta=z_one)
+         END IF
+      END DO
+      CALL lrlosc_metric_operator(.TRUE., 0.0_dp, 1.0_dp, op_s, op_range_s)
+      CALL lrlosc_lattice_2c_force(qs_env, kp, orb, orb, lrlosc_op_overlap, op_s, 0.0_dp, kp%xkp, s_bar, grad)
+      IF (PRESENT(rd_bar_out)) rd_bar_out(:, :, :) = rd_bar
+      IF (PRESENT(tbar_out)) tbar_out(:, :, :) = tbp
+      IF (PRESENT(eps_bar)) eps_bar(:, :) = eps_bar + ebl
+      DEALLOCATE (s_bar, sb, cs)
+      DEALLOCATE (omega_q, rd_bar, m_bar, v_bar, tbp, bb, lo2co, ebl, minv, vsq, t, eps, epsbar, pim, rd, dmat, xi, &
+                  xm, yd, yx, dbar, xbar, xibar, g, gram, igram, gmat, amat, abar, mmat, mbar, grambar, gmbar, tbar, &
+                  tmp, w1, w2, tbuf, raw, rawb, jr, jb)
+   CONTAINS
+      ! orientation: occ(k) -> vir(k+q) from T_p, or vir(k) -> occ(k+q) = conj of the reversed pair
+      SUBROUTINE transitions(io)
+         INTEGER, INTENT(IN)                               :: io
+
+         rev = io == 2
+         IF (rev) THEN
+            pt = store%rv(p)
+            lt0 = nocc
+            rt0 = 0
+         ELSE
+            pt = p
+            lt0 = 0
+            rt0 = nocc
+         END IF
+         CALL lrlosc_store_load_t(store, kp, pt, tbuf)
+      END SUBROUTINE transitions
+      ! raw projection, gap and occupation row of transition ia of the current orientation
+      SUBROUTINE one_transition(ic)
+         INTEGER, INTENT(IN)                               :: ic
+
+         INTEGER                                           :: io, jo
+
+         io = MODULO(ic - 1, nocc) + 1
+         jo = (ic - 1)/nocc + 1
+         IF (rev) THEN
+            raw(:) = CONJG(tbuf(ic, :))
+            gap = kp%eps(nocc + jo, ik) - kp%eps(io, ikq)
+            jr(:) = SQRT(wk)*lo2co(:, nocc + jo, ik)*CONJG(lo2co(:, io, ikq))
+         ELSE
+            raw(:) = tbuf(ic, :)
+            gap = kp%eps(nocc + jo, ikq) - kp%eps(io, ik)
+            jr(:) = SQRT(wk)*lo2co(:, io, ik)*CONJG(lo2co(:, nocc + jo, ikq))
+         END IF
+      END SUBROUTINE one_transition
+   END SUBROUTINE coulomb_occ_kappa_grad
+
+! **************************************************************************************************
+!> \brief Occupation-mode kernel M = T K T^H of lrlosc_curvature occupation_kernel as a function of
+!>        gram = J^H J and G = J^H chi J (modes s > 1e-3 of gram, T = V s^-1/2, q = 1 - r(s)^p,
+!>        h = T^H G T, K = h^+ - h^+ Q^1/2 h Q^1/2 h^+), and its adjoint for Mbar (Hermitian)
+!> \param gram ...
+!> \param gmat ...
+!> \param ctrl ...
+!> \param mbar ...
+!> \param mmat M
+!> \param grambar ...
+!> \param gmbar ...
+! **************************************************************************************************
+   SUBROUTINE occ_kernel_adjoint(gram, gmat, ctrl, mbar, mmat, grambar, gmbar)
+      COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(IN)      :: gram, gmat
+      TYPE(lrlosc_control_type), INTENT(IN)              :: ctrl
+      COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(IN)      :: mbar
+      COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(OUT)     :: mmat, grambar, gmbar
+
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: h, hbar, hp, hpbar, kb, km, tb, tm, u, v, vb, wb, wq
+      INTEGER                                            :: i, j, m, n, nm
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: sel
+      REAL(KIND=dp)                                      :: dr, f, r, sj, tol, x
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: dsig, s, sbar, sig, w
+
+      n = SIZE(gram, 1)
+      mmat = z_zero
+      grambar = z_zero
+      gmbar = z_zero
+      ALLOCATE (v(n, n), s(n), sel(n), sig(n), dsig(n))
+      v(:, :) = 0.5_dp*(gram + CONJG(TRANSPOSE(gram)))
+      CALL herm_eig(v, s)
+      nm = 0
+      DO j = 1, n
+         IF (s(j) <= 1.0E-3_dp) CYCLE
+         nm = nm + 1
+         sel(nm) = j
+         sj = MIN(MAX(s(j), 0.0_dp), 1.0_dp)
+         IF (ctrl%degen_response == lrlosc_degen_smoothstep) THEN
+            IF (sj > 0.5_dp) THEN
+               x = 1.0_dp - sj
+               r = 1.0_dp - x*x*x*(10.0_dp + x*(-15.0_dp + 6.0_dp*x))
+               dr = 30.0_dp*x*x*(1.0_dp - x)**2
+            ELSE
+               x = sj
+               r = x*x*x*(10.0_dp + x*(-15.0_dp + 6.0_dp*x))
+               dr = 30.0_dp*x*x*(1.0_dp - x)**2
+            END IF
+         ELSE
+            r = sj
+            dr = 1.0_dp
+         END IF
+         sig(nm) = SQRT(MAX(1.0_dp - r**ctrl%degen_power, 0.0_dp))
+         ! d sigma / ds = -p r^(p-1) r'/(2 sigma) (0 where sigma vanishes)
+         IF (sig(nm) > 1.0E-12_dp) THEN
+            dsig(nm) = -ctrl%degen_power*r**(ctrl%degen_power - 1.0_dp)*dr/(2.0_dp*sig(nm))
+         ELSE
+            dsig(nm) = 0.0_dp
+         END IF
+      END DO
+      IF (nm == 0) RETURN
+      IF (ALL(sig(1:nm) == 1.0_dp)) RETURN
+      ALLOCATE (tm(n, nm), h(nm, nm), u(nm, nm), w(nm), hp(nm, nm), wq(nm, nm), km(nm, nm), kb(nm, nm), &
+                tb(n, nm), hpbar(nm, nm), wb(nm, nm), hbar(nm, nm), vb(n, n), sbar(n))
+      DO m = 1, nm
+         tm(:, m) = v(:, sel(m))/SQRT(s(sel(m)))
+      END DO
+      h(:, :) = MATMUL(CONJG(TRANSPOSE(tm)), MATMUL(gmat, tm))
+      h(:, :) = 0.5_dp*(h + CONJG(TRANSPOSE(h)))
+      u(:, :) = h
+      CALL herm_eig(u, w)
+      tol = 100.0_dp*EPSILON(1.0_dp)*REAL(MAX(1, nm), dp)*MAX(1.0_dp, MAXVAL(ABS(w)))
+      hp = z_zero
+      DO j = 1, nm
+         IF (ABS(w(j)) > tol) hp = hp + MATMUL(u(:, j:j), CONJG(TRANSPOSE(u(:, j:j))))/w(j)
+      END DO
+      DO j = 1, nm
+         wq(:, j) = sig(1:nm)*h(:, j)*sig(j)
+      END DO
+      km(:, :) = hp - MATMUL(hp, MATMUL(wq, hp))
+      km(:, :) = 0.5_dp*(km + CONJG(TRANSPOSE(km)))
+      mmat(:, :) = MATMUL(tm, MATMUL(km, CONJG(TRANSPOSE(tm))))
+
+      ! adjoint: Kbar = T^H Mbar T, Tbar = 2 Mbar T K
+      kb(:, :) = MATMUL(CONJG(TRANSPOSE(tm)), MATMUL(mbar, tm))
+      tb(:, :) = 2.0_dp*MATMUL(mbar, MATMUL(tm, km))
+      ! K = hp - hp W hp
+      hpbar(:, :) = kb - MATMUL(kb, MATMUL(hp, wq)) - MATMUL(wq, MATMUL(hp, kb))
+      hpbar(:, :) = 0.5_dp*(hpbar + CONJG(TRANSPOSE(hpbar)))
+      wb(:, :) = -MATMUL(hp, MATMUL(kb, hp))
+      ! W = diag(sig) h diag(sig)
+      sbar = 0.0_dp
+      DO j = 1, nm
+         hbar(:, j) = sig(1:nm)*wb(:, j)*sig(j)
+         f = 2.0_dp*REAL(SUM(CONJG(wb(:, j))*h(:, j)*sig(1:nm)), dp)
+         sbar(sel(j)) = sbar(sel(j)) + f*dsig(j)
+      END DO
+      ! hp = h^+ (regular h): hbar -= hp hpbar hp
+      hbar(:, :) = hbar - MATMUL(hp, MATMUL(hpbar, hp))
+      hbar(:, :) = 0.5_dp*(hbar + CONJG(TRANSPOSE(hbar)))
+      ! h = T^H G T
+      gmbar(:, :) = MATMUL(tm, MATMUL(hbar, CONJG(TRANSPOSE(tm))))
+      tb(:, :) = tb + 2.0_dp*MATMUL(gmat, MATMUL(tm, hbar))
+      ! T = V_sel s^-1/2
+      vb = z_zero
+      DO m = 1, nm
+         j = sel(m)
+         vb(:, j) = tb(:, m)/SQRT(s(j))
+         sbar(j) = sbar(j) - 0.5_dp*REAL(DOT_PRODUCT(v(:, j), tb(:, m)), dp)/s(j)**1.5_dp
+      END DO
+      ! eigen-decomposition gram = V diag(s) V^H
+      u = z_zero
+      DEALLOCATE (u)
+      ALLOCATE (u(n, n))
+      u(:, :) = MATMUL(CONJG(TRANSPOSE(v)), vb)
+      DO j = 1, n
+         DO i = 1, n
+            IF (i == j) THEN
+               u(i, j) = sbar(j)
+            ELSE IF (ABS(s(j) - s(i)) > 1.0E-10_dp*MAX(1.0_dp, ABS(s(i)), ABS(s(j)))) THEN
+               u(i, j) = u(i, j)/(s(j) - s(i))
+            ELSE
+               u(i, j) = z_zero
+            END IF
+         END DO
+      END DO
+      grambar(:, :) = MATMUL(v, MATMUL(u, CONJG(TRANSPOSE(v))))
+      grambar(:, :) = 0.5_dp*(grambar + CONJG(TRANSPOSE(grambar)))
+      DEALLOCATE (tm, h, u, w, hp, wq, km, kb, tb, hpbar, wb, hbar, vb, sbar)
+   END SUBROUTINE occ_kernel_adjoint
+
+! **************************************************************************************************
 !> \brief Debug weights X_q = w_q sum_R a_R exp(+2 pi i q.R) with fixed real a_R (so X_-q = conj X_q),
 !>        Hermitian-projected on request
 !> \param kp ...
@@ -387,7 +808,7 @@ CONTAINS
       IF (ctrl%debug_kappa_part /= 3) THEN
          IF (ctrl%frozen_relocalize) THEN
             CALL lrlosc_coulomb_kappa_grad(qs_env, kp, ctrl, lo, store, ri, orb, op, op_range, m_q, v_q, g_q, &
-                                           para_env, grad, rd_bar_out=rdb)
+                                           para_env, grad, rd_bar_out=rdb, clo_bar=clo_bar)
             CALL lrlosc_lo_records_adjoint(kp, ri, orb, op, op_range, para_env, nlo, lo%c_lo, rdb, clo_bar)
          ELSE
             CALL lrlosc_coulomb_kappa_grad(qs_env, kp, ctrl, lo, store, ri, orb, op, op_range, m_q, v_q, g_q, &
@@ -606,7 +1027,8 @@ CONTAINS
       cpar = z_zero
       epar = 0.0_dp
       CALL lrlosc_coulomb_kappa_grad(qs_env, kpp, ctrl, lo, store, ri, orb, op, op_range, m_q, v_q, g_q, &
-                                     para_env, grad, rd_bar_out=rdb, tbar_out=tbar, eps_bar=epar)
+                                     para_env, grad, rd_bar_out=rdb, tbar_out=tbar, eps_bar=epar, &
+                                     clo_bar=clo_bar, cpar_bar=cpar)
       CALL lrlosc_lo_records_adjoint(kpp, ri, orb, op, op_range, para_env, nlo, lo%c_lo, rdb, clo_bar, &
                                      c_mo=kpp%c, tbar=tbar, cmo_bar=cpar)
       DEALLOCATE (tbar)

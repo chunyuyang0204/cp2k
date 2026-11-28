@@ -189,6 +189,9 @@ CONTAINS
          IF (unit_nr > 0) WRITE (unit_nr, '(T3,A)') "LRLOSC| parent MO gauge: largest AO coefficient real"
       END IF
       IF (calc_forces) THEN
+         IF (ctrl%scf_mode == 3) CALL cp_abort(__LOCATION__, &
+            "lrLOSC2: SCF 3 has the total energy of SCF 0 (one ev step only changes the band energies); "// &
+            "use SCF 0 for its forces")
          IF (ctrl%scf_mode /= 0 .AND. ctrl%scf_mode /= 1) CALL cp_abort(__LOCATION__, &
             "lrLOSC2: nuclear forces are implemented for SCF 0 and SCF 1")
          NULLIFY (virial)

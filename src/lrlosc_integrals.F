@@ -1584,9 +1584,11 @@ CONTAINS
 !> \param spin 4 (closed shell, one orientation)
 !> \param max_memory [MB]
 !> \param grad (3, natom), accumulated (replicated on exit)
+!> \param tbar_pairs optional record adjoints Tbar_p(ia, P) of every pair (ntr, naux, npair), replicated;
+!>        replaces the Omega route (occupation-constrained response)
 ! **************************************************************************************************
    SUBROUTINE lrlosc_store_force(store, kp, ri, orb, op, op_range, para_env, c_mo, nlo, c_lo, omega_q, rd_bar, &
-                                 spin, max_memory, grad)
+                                 spin, max_memory, grad, tbar_pairs)
       TYPE(lrlosc_store_type), INTENT(INOUT)             :: store
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_basis_type), INTENT(IN)                :: ri, orb
@@ -1601,6 +1603,8 @@ CONTAINS
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: omega_q, rd_bar
       REAL(KIND=dp), INTENT(IN)                          :: spin, max_memory
       REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT)      :: grad
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN), &
+         OPTIONAL                                        :: tbar_pairs
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'lrlosc_store_force'
 
@@ -1727,14 +1731,18 @@ CONTAINS
                ik = MODULO(ipair - 1, nk) + 1
                iq = (ipair - 1)/nk + 1
                jk = kp%kpq(ik, iq)
-               CALL lrlosc_store_load_t(store, kp, ipair, tbuf)
-               CALL zgemm('N', 'T', ntr, nPs, naux, z_one, tbuf, ntr, omega_q(Pa_s, 1, iq), naux, z_zero, tp, ntr)
-               DO ia = 1, ntr
-                  i = MODULO(ia - 1, nocc) + 1
-                  j = (ia - 1)/nocc + 1
-                  fac(ia) = 2.0_dp*spin*kp%wkp(ik)/(kp%eps(nocc + j, jk) - kp%eps(i, ik))
-                  tp(ia, :) = fac(ia)*tp(ia, :)
-               END DO
+               IF (PRESENT(tbar_pairs)) THEN
+                  tp(1:ntr, :) = tbar_pairs(1:ntr, Pa_s:Pb_s, ipair)
+               ELSE
+                  CALL lrlosc_store_load_t(store, kp, ipair, tbuf)
+                  CALL zgemm('N', 'T', ntr, nPs, naux, z_one, tbuf, ntr, omega_q(Pa_s, 1, iq), naux, z_zero, tp, ntr)
+                  DO ia = 1, ntr
+                     i = MODULO(ia - 1, nocc) + 1
+                     j = (ia - 1)/nocc + 1
+                     fac(ia) = 2.0_dp*spin*kp%wkp(ik)/(kp%eps(nocc + j, jk) - kp%eps(i, ik))
+                     tp(ia, :) = fac(ia)*tp(ia, :)
+                  END DO
+               END IF
                r = store%rep(ipair)
                ir = store%rep_index(r)
                IF (r == ipair) THEN

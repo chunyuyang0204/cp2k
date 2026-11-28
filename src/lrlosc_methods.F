@@ -216,10 +216,10 @@ CONTAINS
             IF (ctrl%force_neglect_response .AND. (LEN_TRIM(ctrl%lo_file_read) == 0 .OR. &
                                                    LEN_TRIM(ctrl%kappa_file_read) == 0)) THEN
                WRITE (unit_nr, '(T3,A)') "LRLOSC| forces: LO and curvature responses NEGLECTED (diagnostic)"
-            ELSE IF (need_resp) THEN
+            ELSE IF (need_resp .AND. ctrl%frozen_relocalize) THEN
                WRITE (unit_nr, '(T3,A)') "LRLOSC| forces: curvature and LO responses at frozen parent MOs"
             ELSE IF (need_resp) THEN
-               WRITE (unit_nr, '(T3,A)') "LRLOSC| forces: curvature and LO responses at frozen parent MOs"
+               WRITE (unit_nr, '(T3,A)') "LRLOSC| forces: curvature, LO and parent-state responses"
             ELSE
                WRITE (unit_nr, '(T3,A)') "LRLOSC| forces: frozen LO file and curvature file (exact)"
             END IF

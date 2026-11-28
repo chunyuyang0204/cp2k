@@ -745,7 +745,10 @@ CONTAINS
 !>        The gradient of F at fixed eps, with mu as the parent-energy adjoint, is the force
 !>        (lrlosc_response_forces with mu).
 !> \param qs_env ...
-!> \param kp state after the ev iterations (parent MOs, response energies)
+!> \param kl state of the occupations of E_L (SCF 2: kp; SCF 5: the SCF 1 orbitals)
+!> \param lo2co_l lo2co of kl
+!> \param kp parent state after the ev iterations (parent MOs, response energies)
+!> \param lo2co_par lo2co of the parent MOs (the band corrections Delta)
 !> \param ctrl ...
 !> \param lo ...
 !> \param kappa ...
@@ -760,10 +763,13 @@ CONTAINS
 !> \param unit_nr ...
 !> \param mu (nmo, nk)
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_scf2_multiplier(qs_env, kp, ctrl, lo, kappa, store, ri, orb, op, op_range, m_q, v_q, &
-                                     para_env, unit_nr, mu)
+   SUBROUTINE lrlosc_scf2_multiplier(qs_env, kl, lo2co_l, kp, lo2co_par, ctrl, lo, kappa, store, ri, orb, op, &
+                                     op_range, m_q, v_q, para_env, unit_nr, mu)
       TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kl
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: lo2co_l
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: lo2co_par
       TYPE(lrlosc_control_type), INTENT(IN)              :: ctrl
       TYPE(lrlosc_lo_type), INTENT(IN)                   :: lo
       TYPE(lrlosc_kappa_type), INTENT(IN)                :: kappa
@@ -796,9 +802,9 @@ CONTAINS
                 g_q(nlo, nlo, nk), vnu(nlo, nlo, nk), cw(nlo, nmo), ebar(nmo, nk), grad(3, kp%natom))
       DO ik = 1, nk
          DO n = 1, nmo
-            cw(:, n) = lo%lo2co(:, n, ik)*0.5_dp*kp%occ(n, ik)
+            cw(:, n) = lo2co_l(:, n, ik)*0.5_dp*kl%occ(n, ik)
          END DO
-         CALL zmm('N', 'C', cw, lo%lo2co(:, :, ik), lam_k(:, :, ik))
+         CALL zmm('N', 'C', cw, lo2co_l(:, :, ik), lam_k(:, :, ik))
       END DO
       lam_r = z_zero
       DO ir = 1, nk
@@ -817,7 +823,7 @@ CONTAINS
       DO it = 1, max_iter
          gr(:, :, :) = ge
          IF (it > 1) THEN
-            CALL lrlosc_nu_potential(kp, lo%lo2co, kappa%kappa_r, mu, gr, vnu)
+            CALL lrlosc_nu_potential(kp, lo2co_par, kappa%kappa_r, mu, gr, vnu)
             gr(:, :, :) = gr + ge
          END IF
          g_q = z_zero
@@ -1071,12 +1077,14 @@ CONTAINS
 !> \param unit_nr ...
 !> \param cpar_out parent-MO adjoint in the localization coordinates lo%loc_c (stage 4)
 !> \param epar_out parent-energy adjoint (stage 4)
-!> \param mu SCF 2: multiplier of the response energies (lrlosc_scf2_multiplier); adds
-!>        L = sum mu_nk <n|V(k)|n> to E_L: its curvature weights, its lam route (potential vnu) and its
-!>        band route Bbar = 2 V lo2co diag(mu) (C_lo, parent-MO and overlap adjoints)
+!> \param mu SCF 2/5: multiplier of the response energies (lrlosc_scf2_multiplier); adds
+!>        L = sum mu_nk <n|V_par(k)|n> (band corrections of the parent MOs kpp) to E_L: its curvature
+!>        weights, its lam route (potential vnu) and its band route Bbar = 2 V_par lo2co_par diag(mu)
+!>        (C_lo, parent-MO and overlap adjoints)
+!> \param lo2co_par with mu: lo2co of the parent MOs kpp%c
 ! **************************************************************************************************
    SUBROUTINE lrlosc_response_forces(qs_env, kp, kpp, ctrl, lo, kappa, store, ri, orb, op, op_range, m_q, v_q, &
-                                     para_env, unit_nr, cpar_out, epar_out, mu)
+                                     para_env, unit_nr, cpar_out, epar_out, mu, lo2co_par)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp, kpp
       TYPE(lrlosc_control_type), INTENT(IN)              :: ctrl
@@ -1095,10 +1103,12 @@ CONTAINS
          OPTIONAL                                        :: epar_out
       REAL(KIND=dp), DIMENSION(:, :), INTENT(IN), &
          OPTIONAL                                        :: mu
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN), &
+         OPTIONAL                                        :: lo2co_par
 
       CHARACTER(len=*), PARAMETER :: routineN = 'lrlosc_response_forces'
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: bnu, snu
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: s_bar, vnu
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: s_bar, vnu, vpar
       REAL(KIND=dp)                                      :: op_range_s
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: gnu
       TYPE(coulomb_operator_type)                        :: op_s
@@ -1144,8 +1154,9 @@ CONTAINS
          gr(i, i, kp%home_r) = gr(i, i, kp%home_r) + REAL(lam_r(i, i, kp%home_r), dp)
       END DO
       IF (PRESENT(mu)) THEN
+         IF (.NOT. PRESENT(lo2co_par)) CPABORT("lrlosc_response_forces: mu needs lo2co_par")
          ALLOCATE (gnu(nlo, nlo, nk), vnu(nlo, nlo, nk))
-         CALL lrlosc_nu_potential(kp, lo%lo2co, kappa%kappa_r, mu, gnu, vnu)
+         CALL lrlosc_nu_potential(kpp, lo2co_par, kappa%kappa_r, mu, gnu, vnu)
          gr(:, :, :) = gr + gnu
          DEALLOCATE (gnu)
       END IF
@@ -1185,16 +1196,17 @@ CONTAINS
       ! C_lo^H S C): Cbar_lo += S C Bbar^H, Cbar_par += S C_lo Bbar, Sbar = C_lo Bbar C^H
       CALL lrlosc_lo_potential(kp, lo%lo2co, kappa%kappa_r, e_l, vk)
       IF (PRESENT(mu)) THEN
-         ALLOCATE (bnu(nlo, nmo), snu(nao, nmo), s_bar(nao, nao, nk))
+         ALLOCATE (bnu(nlo, nmo), snu(nao, nmo), s_bar(nao, nao, nk), vpar(nlo, nlo, nk))
+         CALL lrlosc_lo_potential(kpp, lo2co_par, kappa%kappa_r, dedt, vpar)
          DO ik = 1, nk
             DO n = 1, nmo
-               cw(:, n) = lo%lo2co(:, n, ik)*kp%occ(n, ik)*2.0_dp/REAL(nk, dp)
+               cw(:, n) = lo2co_par(:, n, ik)*kpp%occ(n, ik)*2.0_dp/REAL(nk, dp)
             END DO
             CALL zmm('N', 'N', vnu(:, :, ik), cw, bnu)
             DO n = 1, nmo
-               cw(:, n) = lo%lo2co(:, n, ik)*2.0_dp*mu(n, ik)
+               cw(:, n) = lo2co_par(:, n, ik)*2.0_dp*mu(n, ik)
             END DO
-            CALL zmm('N', 'N', vk(:, :, ik), cw, bnu, beta=z_one)
+            CALL zmm('N', 'N', vpar(:, :, ik), cw, bnu, beta=z_one)
             CALL zmm('N', 'N', lo%c_lo(:, :, ik), bnu, snu)
             CALL zmm('N', 'C', snu, kpp%c(:, :, ik), s_bar(:, :, ik))
             CALL zmm('N', 'N', kp%s(:, :, ik), snu, cpar(:, :, ik), beta=z_one)
@@ -1203,7 +1215,7 @@ CONTAINS
          END DO
          CALL lrlosc_metric_operator(.TRUE., 0.0_dp, 1.0_dp, op_s, op_range_s)
          CALL lrlosc_lattice_2c_force(qs_env, kp, orb, orb, lrlosc_op_overlap, op_s, 0.0_dp, kp%xkp, s_bar, grad)
-         DEALLOCATE (bnu, snu, s_bar, vnu)
+         DEALLOCATE (bnu, snu, s_bar, vnu, vpar)
       END IF
       ! to the MO coordinates of the localization: kpp%c = loc_c Q, Q = loc_c^H S kpp%c
       ALLOCATE (qmat(nmo, nmo), t3(nao, nmo))

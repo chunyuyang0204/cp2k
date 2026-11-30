@@ -66,6 +66,10 @@ MODULE lrlosc_types
       REAL(KIND=dp)                               :: loc_eps_grad = 1.0E-7_dp
       CHARACTER(LEN=default_path_length)          :: lo_file_read = ""
       CHARACTER(LEN=default_path_length)          :: lo_file_write = ""
+      ! warm start of the localization: previous LOs of this run, or a guess file
+      LOGICAL                                     :: warm_start = .FALSE.
+      REAL(KIND=dp)                               :: warm_min_overlap = 0.3_dp
+      CHARACTER(LEN=default_path_length)          :: lo_guess_read = "", lo_guess_write = ""
       ! curvature
       LOGICAL                                     :: include_xc = .TRUE.
       LOGICAL                                     :: screening = .TRUE.

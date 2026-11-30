@@ -24,6 +24,7 @@ MODULE lrlosc_localization
    USE lrlosc_linalg,                   ONLY: chol_solve,&
                                               expm_antiherm,&
                                               herm_eig,&
+                                              herm_power,&
                                               identity,&
                                               svd_left,&
                                               vec_lowdin,&
@@ -131,16 +132,23 @@ CONTAINS
 !> \param iao_atom atom of each IAO
 !> \param lo ...
 !> \param unit_nr ...
+!> \param guess warm start: previous active LOs (nao, nact, nk) in localization order (AO coefficients)
+!> \param used_guess the warm start was used in every block
 ! **************************************************************************************************
-   SUBROUTINE lrlosc_localize(kp, ctrl, iao, iao_atom, lo, unit_nr)
+   SUBROUTINE lrlosc_localize(kp, ctrl, iao, iao_atom, lo, unit_nr, guess, used_guess)
       TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
       TYPE(lrlosc_control_type), INTENT(IN)              :: ctrl
       COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: iao
       INTEGER, DIMENSION(:), INTENT(IN)                  :: iao_atom
       TYPE(lrlosc_lo_type), INTENT(INOUT)                :: lo
       INTEGER, INTENT(IN)                                :: unit_nr
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN), &
+         OPTIONAL                                        :: guess
+      LOGICAL, INTENT(OUT), OPTIONAL                     :: used_guess
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'lrlosc_localize'
+      LOGICAL                                            :: warm_ok
+      REAL(KIND=dp)                                      :: smin_ov
 
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: b, fr, full, u, w
       INTEGER                                            :: c0, c1, handle, i, iblock, ik, nact, &
@@ -179,7 +187,22 @@ CONTAINS
          IF (c1 < c0) CYCLE
          CALL setup_problem(prob, kp, ctrl, w, b(:, c0:c1, :), iao_atom)
          ALLOCATE (u(prob%n, prob%n, nk))
-         CALL initial_rotation(u, ctrl%loc_guess, seed)
+         warm_ok = .FALSE.
+         IF (PRESENT(guess)) THEN
+            IF (SIZE(guess, 1) == kp%nao .AND. SIZE(guess, 2) == nact .AND. SIZE(guess, 3) == nk) THEN
+               CALL warm_rotation(kp, b(:, c0:c1, :), guess(:, c0:c1, :), u, smin_ov)
+               warm_ok = smin_ov >= ctrl%warm_min_overlap
+               IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,I2,A,T56,F12.6,A)') "LRLOSC| warm start block", iblock, &
+                  ": min singular value", smin_ov, MERGE("  used    ", "  rejected", warm_ok)
+            ELSE IF (unit_nr > 0) THEN
+               WRITE (unit_nr, '(T3,A)') "LRLOSC| warm start: dimensions of the previous LOs differ, not used"
+            END IF
+         END IF
+         IF (PRESENT(used_guess)) THEN
+            IF (iblock == 1) used_guess = .TRUE.
+            used_guess = used_guess .AND. warm_ok
+         END IF
+         IF (.NOT. warm_ok) CALL initial_rotation(u, ctrl%loc_guess, seed)
          CALL optimize(prob, ctrl, u, obj, unit_nr, iblock)
          IF (iblock == 1) THEN
             lo%objective_occ = obj
@@ -863,6 +886,48 @@ CONTAINS
    END SUBROUTINE initial_rotation
 
 ! **************************************************************************************************
+!> \brief Warm start: U_0(k) = polar factor of M = (C B)^H S Phi_prev, the rotation of the active block
+!>        closest to the previous LOs Phi_prev in the current metric
+!> \param kp ...
+!> \param b active block columns (nmo, n, nk) in parent-MO coordinates
+!> \param phi previous LOs of the block (nao, n, nk)
+!> \param u (n, n, nk)
+!> \param smin smallest singular value of M over k (1: the previous LOs lie in the block space)
+! **************************************************************************************************
+   SUBROUTINE warm_rotation(kp, b, phi, u, smin)
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: b, phi
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)  :: u
+      REAL(KIND=dp), INTENT(OUT)                         :: smin
+
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: cb, g, m, sp
+      INTEGER                                            :: ik, n
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: w
+
+      n = SIZE(b, 2)
+      smin = HUGE(1.0_dp)
+      IF (n == 0) RETURN
+      ALLOCATE (cb(kp%nao, n), sp(kp%nao, n), m(n, n), g(n, n), w(n))
+      DO ik = 1, kp%nk
+         CALL zmm('N', 'N', kp%c(:, :, ik), b(:, :, ik), cb)
+         CALL zmm('N', 'N', kp%s(:, :, ik), phi(:, :, ik), sp)
+         CALL zmm('C', 'N', cb, sp, m)
+         CALL zmm('C', 'N', m, m, g)
+         CALL herm_eig(g, w)
+         smin = MIN(smin, SQRT(MAX(w(1), 0.0_dp)))
+         IF (w(1) <= 1.0E-12_dp) THEN
+            u(:, :, ik) = identity(n)
+            CYCLE
+         END IF
+         ! U = M (M^H M)^-1/2
+         CALL zmm('C', 'N', m, m, g)
+         CALL herm_power(g, -0.5_dp, 0.0_dp)
+         CALL zmm('N', 'N', m, g, u(:, :, ik))
+      END DO
+      DEALLOCATE (cb, sp, m, g, w)
+   END SUBROUTINE warm_rotation
+
+! **************************************************************************************************
 !> \brief Riemannian L-BFGS with Armijo backtracking
 !> \param prob ...
 !> \param ctrl ...
@@ -959,8 +1024,9 @@ CONTAINS
       CALL evaluate(prob, u, obj, sbar, ebar, g)
       gnorm = SQRT(inner(g, g))
       IF (unit_nr > 0) THEN
-         WRITE (unit_nr, '(T3,A,I2,A,ES20.12,A,ES11.3,A,L2)') "LRLOSC| block ", iblock, &
-            " final J =", obj, "  |g| =", gnorm, "  converged:", converged
+         WRITE (unit_nr, '(T3,A,I2,A,ES20.12,A,ES11.3,A,L2,A,I7)') "LRLOSC| block ", iblock, &
+            " final J =", obj, "  |g| =", gnorm, "  converged:", converged, "  iterations", &
+            MIN(iter, ctrl%loc_max_iter)
          WRITE (unit_nr, '(T3,A,ES20.12,A,ES20.12)') "LRLOSC|   mean spatial variance", sbar, &
             "  scaled energy variance", ebar
       END IF

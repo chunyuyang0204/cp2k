@@ -94,6 +94,9 @@ MODULE lrlosc_methods
 
    PUBLIC :: lrlosc_post_scf
 
+   ! WARM_START: active LOs (nao, nact, nk, AO coefficients, localization order) of the previous call
+   COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :), SAVE :: warm_lo
+
 CONTAINS
 
 ! **************************************************************************************************
@@ -119,7 +122,9 @@ CONTAINS
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: ddir
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :, :) :: pk
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: hfull, tmpv
-      LOGICAL                                            :: have_store, macro_ok, mo_stale, need_resp
+      LOGICAL                                            :: have_store, macro_ok, mo_stale, need_resp, &
+                                                            used_guess
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)  :: guess_lo
       TYPE(lrlosc_store_type)                            :: store
       TYPE(lrlosc_kp_type)                               :: kpp
       REAL(KIND=dp)                                      :: deig, e_frozen, e_tmp, gap_full
@@ -320,7 +325,31 @@ CONTAINS
          END DO
          CALL lrlosc_iao_coefficients(kp, smin, som, iao)
          IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,T60,I7)') "LRLOSC| number of IAOs", minb%nbf
-         CALL lrlosc_localize(kp, ctrl, iao, iao_atom, lo, unit_nr)
+         ! warm start: a guess file, else the LOs of the previous call of this run
+         used_guess = .FALSE.
+         IF (LEN_TRIM(ctrl%lo_guess_read) > 0) THEN
+            CALL read_guess_file(ctrl%lo_guess_read, kp, minb%nbf, guess_lo, para_env)
+            IF (unit_nr > 0) WRITE (unit_nr, '(T3,A,A)') "LRLOSC| warm start from ", TRIM(ctrl%lo_guess_read)
+         ELSE IF (ctrl%warm_start .AND. ALLOCATED(warm_lo)) THEN
+            ALLOCATE (guess_lo, SOURCE=warm_lo)
+            IF (unit_nr > 0) WRITE (unit_nr, '(T3,A)') "LRLOSC| warm start from the LOs of the previous step"
+         END IF
+         CALL lrlosc_localize(kp, ctrl, iao, iao_atom, lo, unit_nr, guess=guess_lo, used_guess=used_guess)
+         IF (ALLOCATED(guess_lo)) DEALLOCATE (guess_lo)
+         ! active LOs in localization order for the next warm start
+         IF (ctrl%warm_start .OR. LEN_TRIM(ctrl%lo_guess_write) > 0) THEN
+            ALLOCATE (guess_lo(kp%nao, lo%n_active, kp%nk))
+            DO ik = 1, kp%nk
+               CALL zmm('N', 'N', lo%loc_c(:, :, ik), lo%loc_full(:, 1:lo%n_active, ik), guess_lo(:, :, ik))
+            END DO
+            IF (LEN_TRIM(ctrl%lo_guess_write) > 0) CALL write_guess_file(ctrl%lo_guess_write, kp, guess_lo, para_env)
+            IF (ctrl%warm_start) THEN
+               IF (ALLOCATED(warm_lo)) DEALLOCATE (warm_lo)
+               CALL MOVE_ALLOC(guess_lo, warm_lo)
+            ELSE
+               DEALLOCATE (guess_lo)
+            END IF
+         END IF
          IF (ctrl%frozen_relocalize) THEN
             ! frozen MOs are not S-orthonormal away from their own geometry: use lo2co = C_lo^H S C
             ! (the form the gradients differentiate) instead of full^H
@@ -745,6 +774,12 @@ CONTAINS
       ctrl%lo_file_read = cval
       CALL section_vals_val_get(section, "LO_FILE_WRITE", c_val=cval)
       ctrl%lo_file_write = cval
+      CALL section_vals_val_get(section, "WARM_START", l_val=ctrl%warm_start)
+      CALL section_vals_val_get(section, "WARM_START_MIN_OVERLAP", r_val=ctrl%warm_min_overlap)
+      CALL section_vals_val_get(section, "LO_GUESS_FILE_READ", c_val=cval)
+      ctrl%lo_guess_read = cval
+      CALL section_vals_val_get(section, "LO_GUESS_FILE_WRITE", c_val=cval)
+      ctrl%lo_guess_write = cval
       CALL section_vals_val_get(section, "KAPPA_FILE_READ", c_val=cval)
       ctrl%kappa_file_read = cval
       CALL section_vals_val_get(section, "KAPPA_FILE_WRITE", c_val=cval)
@@ -962,6 +997,83 @@ CONTAINS
          CALL close_file(iunit)
       END IF
    END SUBROUTINE write_lo_file
+
+! **************************************************************************************************
+!> \brief Active LOs for LO_GUESS_FILE_READ: "nk nao nact", then per k "ik kx ky kz" and the
+!>        AO coefficients (nao, nact) as "re im" lines in column-major order
+!> \param fname ...
+!> \param kp ...
+!> \param phi (nao, nact, nk)
+!> \param para_env ...
+! **************************************************************************************************
+   SUBROUTINE write_guess_file(fname, kp, phi, para_env)
+      CHARACTER(LEN=*), INTENT(IN)                       :: fname
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
+      COMPLEX(KIND=dp), DIMENSION(:, :, :), INTENT(IN)   :: phi
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+
+      INTEGER                                            :: i, ik, iunit, j
+
+      IF (para_env%is_source()) THEN
+         CALL open_file(fname, file_status="REPLACE", file_action="WRITE", unit_number=iunit)
+         WRITE (iunit, '(3I8)') kp%nk, kp%nao, SIZE(phi, 2)
+         DO ik = 1, kp%nk
+            WRITE (iunit, '(I8,3ES26.16)') ik, kp%xkp(:, ik)
+            DO j = 1, SIZE(phi, 2)
+               DO i = 1, kp%nao
+                  WRITE (iunit, '(2ES26.16)') phi(i, j, ik)
+               END DO
+            END DO
+         END DO
+         CALL close_file(iunit)
+      END IF
+   END SUBROUTINE write_guess_file
+
+! **************************************************************************************************
+!> \brief Read a LO_GUESS_FILE_WRITE file (active LOs, AO coefficients)
+!> \param fname ...
+!> \param kp ...
+!> \param nact expected number of active LOs
+!> \param phi (nao, nact, nk), allocated here
+!> \param para_env ...
+! **************************************************************************************************
+   SUBROUTINE read_guess_file(fname, kp, nact, phi, para_env)
+      CHARACTER(LEN=*), INTENT(IN)                       :: fname
+      TYPE(lrlosc_kp_type), INTENT(IN)                   :: kp
+      INTEGER, INTENT(IN)                                :: nact
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :), &
+         INTENT(OUT)                                     :: phi
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+
+      INTEGER                                            :: i, idum, ik, iunit, j, jk
+      INTEGER, DIMENSION(3)                              :: dims
+      REAL(KIND=dp), DIMENSION(2)                        :: zz
+      REAL(KIND=dp), DIMENSION(3)                        :: xk
+
+      IF (para_env%is_source()) THEN
+         CALL open_file(fname, file_status="OLD", file_action="READ", unit_number=iunit)
+         READ (iunit, *) dims
+      END IF
+      CALL para_env%bcast(dims)
+      IF (dims(1) /= kp%nk .OR. dims(2) /= kp%nao .OR. dims(3) /= nact) CALL cp_abort(__LOCATION__, &
+         "lrLOSC2: LO guess file dimensions differ")
+      ALLOCATE (phi(kp%nao, nact, kp%nk))
+      IF (para_env%is_source()) THEN
+         DO ik = 1, kp%nk
+            READ (iunit, *) idum, xk
+            jk = lrlosc_mesh_index(kp%xkp, xk)
+            IF (jk < 1) CPABORT("lrLOSC2: LO guess file k point is not on the mesh")
+            DO j = 1, nact
+               DO i = 1, kp%nao
+                  READ (iunit, *) zz
+                  phi(i, j, jk) = CMPLX(zz(1), zz(2), KIND=dp)
+               END DO
+            END DO
+         END DO
+         CALL close_file(iunit)
+      END IF
+      CALL para_env%bcast(phi)
+   END SUBROUTINE read_guess_file
 
 ! **************************************************************************************************
 !> \brief ...

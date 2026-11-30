@@ -165,6 +165,38 @@ CONTAINS
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
+      CALL keyword_create(keyword, __LOCATION__, name="WARM_START", &
+                          description="Start the localization from the LOs of the previous lrLOSC2 call of this "// &
+                          "run (MD, GEO_OPT, ...), projected onto the new active space (polar factor of "// &
+                          "the overlap). The LOs then follow one minimum of the objective continuously; "// &
+                          "a random start can land on another, nearly degenerate minimum with a different "// &
+                          "energy. The first call uses INITIAL_GUESS. The saved LOs are those of the "// &
+                          "previous call of the process (several beads or replicas share them).", &
+                          usage="WARM_START T", default_l_val=.FALSE., lone_keyword_l_val=.TRUE.)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="WARM_START_MIN_OVERLAP", &
+                          description="Fall back to INITIAL_GUESS when the smallest singular value of the "// &
+                          "overlap of the previous LOs with the new active space is below this value.", &
+                          usage="WARM_START_MIN_OVERLAP 0.3", default_r_val=0.3_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="LO_GUESS_FILE_READ", &
+                          description="Warm start of the localization from the active LOs in this file "// &
+                          "(written by LO_GUESS_FILE_WRITE, possibly at another geometry).", &
+                          usage="LO_GUESS_FILE_READ guess.dat", default_c_val="")
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="LO_GUESS_FILE_WRITE", &
+                          description="Write the active LOs (AO coefficients, localization order) for "// &
+                          "LO_GUESS_FILE_READ.", &
+                          usage="LO_GUESS_FILE_WRITE guess.dat", default_c_val="")
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
       CALL keyword_create(keyword, __LOCATION__, name="KAPPA_FILE_READ", &
                           description="Read kappa_R (including the head) instead of computing it.", &
                           usage="KAPPA_FILE_READ kappa.dat", default_c_val="")
